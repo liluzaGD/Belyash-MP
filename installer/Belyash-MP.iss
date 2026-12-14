@@ -33,7 +33,9 @@ OutputDir={#Output}
 OutputBaseFilename=Belyash-MP-Setup
 Compression=lzma2
 SolidCompression=yes
+#ifndef BundleDir
 ArchiveExtraction=full
+#endif
 RestartApplications=no
 #ifdef SmokeTest
 Uninstallable=no
@@ -49,7 +51,11 @@ Name: "ru"; MessagesFile: "compiler:Languages\Russian.isl"
 
 [Messages]
 WelcomeLabel1=Установка Belyash MP
+#ifdef BundleDir
+WelcomeLabel2=Мастер установит Belyash music player {#PlayerVersion} для текущего пользователя.%n%nВсе файлы плеера уже в установщике. Если на компьютере нет Microsoft Edge WebView2, мастер предложит скачать и установить этот компонент.%n%nПеред обновлением закрой Belyash MP.
+#else
 WelcomeLabel2=Мастер установит Belyash music player {#PlayerVersion} для текущего пользователя.%n%nМастер проверит архив рядом с установщиком или загрузит его из GitHub Releases. Если понадобится Microsoft Edge WebView2, мастер предложит его установить.%n%nПеред обновлением закрой Belyash MP.
+#endif
 
 #ifndef SmokeTest
 [Tasks]
@@ -70,21 +76,30 @@ Type: files; Name: "{app}\Belyash-MP.repository"
 #ifndef SmokeTest
 Source: "{#Tools}\{#Bootstrapper}"; Flags: dontcopy noencryption
 #endif
+#ifdef BundleDir
+Source: "{#BundleDir}\Belyash MP.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#BundleDir}\WebView2Loader.dll"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#BundleDir}\THIRD-PARTY-NOTICES.txt"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#BundleDir}\WebView2-LICENSE.txt"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#BundleDir}\WebView2-NOTICE.txt"; DestDir: "{app}"; Flags: ignoreversion
+#else
 ; A private release can be installed from the two files downloaded by the owner.
 Source: "{src}\{#Payload}"; DestDir: "{app}"; ExternalSize: {#UnpackedSize}; Hash: "{#PayloadHash}"; Flags: external extractarchive ignoreversion; Check: UsesLocalArchive
 #ifdef SmokeTest
 Source: "http://127.0.0.1:{#TestPort}/{#Payload}"; DestDir: "{app}"; DestName: "{#Payload}"; ExternalSize: {#UnpackedSize}; Hash: "{#PayloadHash}"; Flags: external download extractarchive ignoreversion; Check: not UsesLocalArchive
 #else
 #ifdef Repository
-Source: "https://github.com/{#Repository}/releases/download/v{#PlayerVersion}/{#Payload}"; DestDir: "{app}"; DestName: "{#Payload}"; ExternalSize: {#UnpackedSize}; Hash: "{#PayloadHash}"; Flags: external download extractarchive ignoreversion; Check: not UsesLocalArchive
+Source: "https://github.com/{#Repository}/releases/download/{#PlayerTag}/{#Payload}"; DestDir: "{app}"; DestName: "{#Payload}"; ExternalSize: {#UnpackedSize}; Hash: "{#PayloadHash}"; Flags: external download extractarchive ignoreversion; Check: not UsesLocalArchive
 #else
 ; Only a local build without an origin uses this page. The GitHub workflow
 ; always compiles a fixed URL with no user input.
 Source: "{code:DownloadUrl}"; DestDir: "{app}"; DestName: "{#Payload}"; ExternalSize: {#UnpackedSize}; Hash: "{#PayloadHash}"; Flags: external download extractarchive ignoreversion; Check: not UsesLocalArchive
 #endif
 #endif
+#endif
 
 [Code]
+#ifndef BundleDir
 #ifndef SmokeTest
 #ifndef Repository
 var
@@ -103,7 +118,7 @@ procedure InitializeWizard;
 begin
   RepositoryPage := CreateInputQueryPage(wpWelcome, 'Репозиторий Belyash MP',
     'Локальная сборка без заданного адреса GitHub',
-    'Укажи публичный репозиторий с релизом v{#PlayerVersion} или положи {#Payload} рядом с установщиком и открой его заново.');
+    'Укажи публичный репозиторий с релизом {#PlayerTag} или положи {#Payload} рядом с установщиком и открой его заново.');
   RepositoryPage.Add('Имя владельца и репозитория, например myname/Belyash-MP', False);
 end;
 
@@ -133,10 +148,13 @@ end;
 
 function DownloadUrl(Param: String): String;
 begin
-  Result := 'https://github.com/' + RepositoryPage.Values[0] + '/releases/download/v{#PlayerVersion}/{#Payload}';
+  Result := 'https://github.com/' + RepositoryPage.Values[0] + '/releases/download/{#PlayerTag}/{#Payload}';
 end;
 #endif
+#endif
+#endif
 
+#ifndef SmokeTest
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   Repo: String;
@@ -145,8 +163,12 @@ begin
 #ifdef Repository
   Repo := '{#Repository}';
 #else
+#ifdef BundleDir
+  Exit;
+#else
   if UsesLocalArchive then Exit;
   Repo := Trim(RepositoryPage.Values[0]);
+#endif
 #endif
   if Repo <> '' then SaveStringToFile(ExpandConstant('{app}\Belyash-MP.repository'), Repo, False);
 end;

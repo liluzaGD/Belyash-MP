@@ -4,7 +4,8 @@ param(
     [string] $Repository = $env:GITHUB_REPOSITORY,
     [ValidateSet('x86_64-pc-windows-msvc','x86_64-pc-windows-gnu')]
     [string] $Target = 'x86_64-pc-windows-msvc',
-    [switch] $ExistingArchive
+    [switch] $ExistingArchive,
+    [switch] $WebInstaller
 )
 
 Set-StrictMode -Version Latest
@@ -15,7 +16,8 @@ Add-Type -AssemblyName System.IO.Compression.FileSystem
 Add-Type -AssemblyName System.IO.Compression
 $utf8 = New-Object Text.UTF8Encoding($false)
 $version = [regex]::Match((Get-Content -Raw -LiteralPath 'Cargo.toml'), '(?m)^version\s*=\s*"(\d+\.\d+\.\d+)"').Groups[1].Value
-if (-not $version) { throw 'Expected a numeric version like 0.1.0 in Cargo.toml' }
+if (-not $version) { throw 'Expected a numeric version like 1.0.0 in Cargo.toml' }
+$tag = 'v' + ($version -replace '\.0$','')
 if ($Repository) {
     $Repository = $Repository.Trim().TrimEnd('/') -replace '^https://github\.com/', '' -replace '\.git$', ''
     if ($Repository -notmatch '^[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}$' -or $Repository.Contains('..')) {
@@ -24,7 +26,7 @@ if ($Repository) {
 }
 if ($env:GITHUB_ACTIONS -and -not $Repository) { throw 'Missing GITHUB_REPOSITORY' }
 $cache = Join-Path $root 'target\compiler'
-$output = Join-Path $root "dist\v$version"
+$output = Join-Path $root "dist\$tag"
 $work = Join-Path $root ("target\package\" + [guid]::NewGuid().ToString('N'))
 $null = New-Item -ItemType Directory -Force -Path $cache,$output,$work
 $payload = 'Belyash-MP-win-x64.zip'
@@ -111,12 +113,21 @@ try {
 } finally { $zip.Dispose() }
 
 $hash = Get-BelyashSha256 $archive
-$options = @('/Q',"/DPlayerVersion=$version","/DUnpackedSize=$size","/DPayloadHash=$hash","/DOutput=$work","/DTools=$cache")
+$options = @('/Q',"/DPlayerVersion=$version","/DPlayerTag=$tag","/DUnpackedSize=$size","/DPayloadHash=$hash","/DOutput=$work","/DTools=$cache")
 if ($Repository) {
     $options += "/DRepository=$Repository"
-    Write-Host "Download URL: https://github.com/$Repository/releases/download/v$version/$payload"
-} else {
-    Write-Warning 'No GitHub repository specified. This local build asks for the repository or uses the matching ZIP beside it.'
+    Write-Host "Update repository: https://github.com/$Repository"
+}
+if (!$WebInstaller) {
+    $bundle = Join-Path $work 'bundle'
+    [IO.Compression.ZipFile]::ExtractToDirectory($archive, $bundle)
+    if ((Get-Item -LiteralPath (Join-Path $bundle 'Belyash MP.exe')).VersionInfo.ProductVersion -ne $version) {
+        throw 'Archive version does not match Cargo.toml'
+    }
+    $options += "/DBundleDir=$bundle"
+    Write-Host 'Embedding all player files in the installer'
+} elseif (!$Repository) {
+    Write-Warning 'The web installer will ask for the GitHub project or use a matching local ZIP.'
 }
 & $iscc @options (Join-Path $root 'installer\Belyash-MP.iss')
 if ($LASTEXITCODE -ne 0) { throw 'Inno Setup compilation failed' }

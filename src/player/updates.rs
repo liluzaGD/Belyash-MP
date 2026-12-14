@@ -271,7 +271,10 @@ impl Player {
                             div()
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_size(px(15.))
-                                .child(format!("{SHORT_NAME} {CURRENT}")),
+                                .child(format!(
+                                    "{SHORT_NAME} {}",
+                                    crate::updates::display_version(CURRENT)
+                                )),
                         )
                         .child(
                             div()

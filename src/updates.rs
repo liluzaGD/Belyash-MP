@@ -5,7 +5,21 @@ use ureq::tls::{TlsConfig, TlsProvider};
 
 pub const CURRENT: &str = env!("CARGO_PKG_VERSION");
 const SETUP: &str = "Belyash-MP-Setup.exe";
-const PAYLOAD: &str = "Belyash-MP-win-x64.zip";
+
+// GitHub uses v1.0 for a .0 patch release. Cargo and Windows keep 1.0.0.
+pub fn display_version(version: &str) -> &str {
+    version.strip_suffix(".0").unwrap_or(version)
+}
+
+fn release_version(tag: &str) -> Result<Version, CheckError> {
+    let raw = tag.strip_prefix('v').unwrap_or(tag);
+    if raw.matches('.').count() == 1 && raw.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+        Version::parse(&format!("{raw}.0"))
+    } else {
+        Version::parse(raw)
+    }
+    .map_err(|_| CheckError::Malformed)
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Repository(String);
@@ -113,19 +127,15 @@ impl Repository {
             return Ok(Report::Current);
         }
         let tag = release.tag_name.as_str();
-        let version = Version::parse(tag.strip_prefix('v').unwrap_or(tag))
-            .map_err(|_| CheckError::Malformed)?;
+        let version = release_version(tag)?;
         let installed = Version::parse(current).map_err(|_| CheckError::Malformed)?;
         if !version.pre.is_empty() || !version.cmp_precedence(&installed).is_gt() {
             return Ok(Report::Current);
         }
-        let present = |name: &str| {
-            release
-                .assets
-                .iter()
-                .any(|a| a.name == name && a.state == "uploaded" && a.size > 0)
-        };
-        let installer = present(SETUP) && present(PAYLOAD);
+        let installer = release
+            .assets
+            .iter()
+            .any(|a| a.name == SETUP && a.state == "uploaded" && a.size > 0);
         // Never open a URL taken from free-form release metadata.
         let url = if installer {
             format!(
@@ -136,7 +146,7 @@ impl Repository {
             format!("https://github.com/{}/releases/tag/{tag}", self.slug())
         };
         Ok(Report::New {
-            version: version.to_string(),
+            version: display_version(&version.to_string()).to_owned(),
             url,
             installer,
         })
@@ -243,28 +253,34 @@ mod tests {
     }
 
     #[test]
-    fn exact_release_link_requires_matching_files() {
-        let mut reply = serde_json::json!({"tag_name":"v0.10.0","draft":false,"prerelease":false,"assets":[
-            {"name":SETUP,"state":"uploaded","size":9,"browser_download_url":"https://example.org/wrong"}]});
+    fn one_installer_is_enough_for_short_or_full_tags() {
+        let mut reply = serde_json::json!({"tag_name":"v1.0","draft":false,"prerelease":false,"assets":[
+            {"name":SETUP,"state":"uploaded","size":0,"browser_download_url":"https://example.org/wrong"}]});
         assert_eq!(
             repo().compare(reply.to_string().as_bytes(), "0.9.9"),
             Ok(Report::New {
-                version: "0.10.0".into(),
-                url: "https://github.com/owner/Belyash-MP/releases/tag/v0.10.0".into(),
+                version: "1.0".into(),
+                url: "https://github.com/owner/Belyash-MP/releases/tag/v1.0".into(),
                 installer: false
             })
         );
-        reply["assets"]
-            .as_array_mut()
-            .unwrap()
-            .push(serde_json::json!({"name":PAYLOAD,"state":"uploaded","size":10}));
+        reply["assets"][0]["size"] = 10.into();
         assert_eq!(
             repo().compare(reply.to_string().as_bytes(), "0.9.9"),
             Ok(Report::New {
-                version: "0.10.0".into(),
-                url: "https://github.com/owner/Belyash-MP/releases/download/v0.10.0/Belyash-MP-Setup.exe".into(),
+                version: "1.0".into(),
+                url: "https://github.com/owner/Belyash-MP/releases/download/v1.0/Belyash-MP-Setup.exe".into(),
                 installer: true
             })
+        );
+        assert_eq!(
+            repo().compare(reply.to_string().as_bytes(), "1.0.0"),
+            Ok(Report::Current)
+        );
+        reply["tag_name"] = "v1.0.1".into();
+        assert!(
+            matches!(repo().compare(reply.to_string().as_bytes(), "1.0.0"),
+            Ok(Report::New { version, installer: true, .. }) if version == "1.0.1")
         );
         reply["tag_name"] = "../x".into();
         assert_eq!(

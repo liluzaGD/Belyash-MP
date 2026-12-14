@@ -5,7 +5,7 @@ const path = require('node:path');
 const assert = require('node:assert/strict');
 const { spawn } = require('node:child_process');
 const { createHash } = require('node:crypto');
-const [compiler, version, zipPath, work, size] = process.argv.slice(2);
+const [compiler, version, zipPath, work, size, tag] = process.argv.slice(2);
 const archive = fs.readFileSync(zipPath);
 const sha = createHash('sha256').update(archive).digest('hex');
 let invalid = false;
@@ -30,8 +30,19 @@ function run(file, args) {
 }
 server.listen(0, '127.0.0.1', async () => {
   try {
+    const single = path.join(work, 'single');
+    fs.mkdirSync(single);
+    assert.equal(await run(compiler, ['/Q', '/DSmokeTest', '/DPlayerVersion=' + version,
+      '/DPlayerTag=' + tag, '/DBundleDir=' + path.join(work, 'bundle'), '/DOutput=' + single,
+      path.resolve('installer/Belyash-MP.iss')]), 0);
+    assert.deepEqual(fs.readdirSync(single), ['Belyash-MP-Setup.exe']);
+    assert.equal(await run(path.join(single, 'Belyash-MP-Setup.exe'), [
+      '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-', '/DIR=' + path.join(work, 'standalone'),
+      '/LOG=' + path.join(work, 'standalone.log')]), 0);
+    assert.equal(requests, 0);
+    console.log('standalone: installed from one EXE');
     assert.equal(await run(compiler, ['/Q', '/DSmokeTest', '/DTestPort=' + server.address().port,
-      '/DPlayerVersion=' + version, '/DUnpackedSize=' + size, '/DPayloadHash=' + sha,
+      '/DPlayerVersion=' + version, '/DPlayerTag=' + tag, '/DUnpackedSize=' + size, '/DPayloadHash=' + sha,
       '/DOutput=' + work, path.resolve('installer/Belyash-MP.iss')]), 0);
     for (const name of ['valid', 'altered', 'local', 'local-altered']) {
       invalid = name.endsWith('altered');
