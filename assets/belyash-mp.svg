@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="256" height="256" viewBox="0 0 100 100">
+<defs>
+ <linearGradient id="crust" x2=".28" y2="1">
+  <stop stop-color="#ffe796"/><stop offset=".58" stop-color="#ffbb4c"/><stop offset="1" stop-color="#f38a25"/>
+ </linearGradient>
+ <g id="fold"><path fill="#cb5c1a" d="M35 36Q39 23 53 18Q44 23 44 31L43 34Z"/><path fill="#ffdd83" d="M44 31Q43 24 53 18Q47 23 48 30Z"/></g>
+</defs>
+<path fill="#672811" d="M49 1Q63 0 74 7Q94 14 98 40Q103 61 88 79Q78 96 53 99Q31 101 17 87Q1 75 1 54Q-1 35 9 23Q21 3 49 1"/>
+<path fill="#d55a16" d="M49 4C106 4 113 91 53 96C-9 99-16 9 49 4"/>
+<path fill="url(#crust)" d="M48 4C86 0 111 50 84 77C65 97 25 94 9 67C-7 39 15 6 48 4"/>
+<path fill="#fff1b4" d="M12 46Q13 17 46 10Q19 19 12 46"/>
+<g transform="translate(0 -3)">
+ <use xlink:href="#fold"/><use xlink:href="#fold" transform="rotate(45 50 50)"/><use xlink:href="#fold" transform="rotate(90 50 50)"/><use xlink:href="#fold" transform="rotate(135 50 50)"/><use xlink:href="#fold" transform="rotate(180 50 50)"/><use xlink:href="#fold" transform="rotate(225 50 50)"/><use xlink:href="#fold" transform="rotate(270 50 50)"/><use xlink:href="#fold" transform="rotate(315 50 50)"/>
+ <path fill="#572315" d="M41 30Q50 25 58 30Q68 32 70 42Q75 50 70 58Q67 68 58 70Q50 75 41 70Q31 67 30 58Q25 50 30 41Q32 33 41 30"/>
+ <path fill="#fff4cc" d="M43 40Q43 36 47 38L63 47Q67 50 63 53L47 62Q43 64 43 60Z"/>
+</g>
+</svg>

@@ -1,0 +1,78 @@
+name: Build Belyash MP release
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: belyash-mp-release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    if: github.ref_name == github.event.repository.default_branch && github.ref_type == 'branch'
+    runs-on: windows-2022
+    timeout-minutes: 60
+    permissions:
+      contents: write
+    env:
+      CARGO_BUILD_JOBS: "3"
+      RUST_MIN_STACK: "16777216"
+      CARGO_PROFILE_RELEASE_STRIP: debuginfo
+      CARGO_PROFILE_RELEASE_OPT_LEVEL: "2"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+      BELYASH_MP_REPOSITORY: ${{ github.repository }}
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check release version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $version = [regex]::Match((Get-Content -Raw Cargo.toml), '(?m)^version\s*=\s*"(\d+\.\d+\.\d+)"').Groups[1].Value
+          if (!$version) { throw 'Expected a numeric Cargo.toml version' }
+          $tag = "v$version"
+          "BELYASH_MP_TAG=$tag" >> $env:GITHUB_ENV
+          $releases = gh release list --repo $env:GITHUB_REPOSITORY --limit 100 --json tagName --jq '.[].tagName'
+          if ($LASTEXITCODE) { throw 'Cannot list releases' }
+          if ($releases -contains $tag) { throw "Release $tag already exists. Increment the version first." }
+
+      - name: Prepare Windows toolchain
+        run: |
+          rustup update stable --no-self-update
+          if ($LASTEXITCODE) { throw 'Rust update failed' }
+          rustup default stable-x86_64-pc-windows-msvc
+          if ($LASTEXITCODE) { throw 'Toolchain unavailable' }
+          $fxc = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\fxc.exe" | Sort-Object FullName -Descending | Select-Object -First 1
+          if (!$fxc) { throw 'Missing Windows SDK shader compiler' }
+          "GPUI_FXC_PATH=$($fxc.FullName)" >> $env:GITHUB_ENV
+
+      - name: Test JavaScript and Rust
+        run: |
+          node --test tests/playback.test.cjs
+          if ($LASTEXITCODE) { throw 'JavaScript tests failed' }
+          cargo test --locked --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE) { throw 'Rust tests failed' }
+
+      - name: Build player and pinned web installer
+        run: ./scripts/Build-Release.ps1 -Repository $env:GITHUB_REPOSITORY
+
+      - name: Check installer with a local download
+        run: ./scripts/Test-Installer.ps1
+
+      - name: Create a draft on GitHub
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $dir = "dist/$env:BELYASH_MP_TAG"
+          $notes = "Скачайте **Belyash-MP-Setup.exe**. Для приватного выпуска сохраните рядом **Belyash-MP-win-x64.zip** из этого же выпуска. Для открытого выпуска установщик может скачать архив сам. Требуется Windows 10 или 11 x64 и Microsoft Edge WebView2."
+          gh release create $env:BELYASH_MP_TAG --repo $env:GITHUB_REPOSITORY --target $env:GITHUB_SHA --draft --title "Belyash music player $env:BELYASH_MP_TAG" --notes "$notes" "$dir/Belyash-MP-Setup.exe" "$dir/Belyash-MP-win-x64.zip" "$dir/SHA256SUMS.txt"
+          if ($LASTEXITCODE) { throw 'Draft creation failed' }

@@ -1,0 +1,360 @@
+use super::transport::{ControlHint, sign};
+use super::*;
+use crate::playback::{RowResult, SearchState, SearchTrack};
+use std::time::Instant;
+
+#[derive(Clone, PartialEq)]
+struct Target {
+    source: &'static str,
+    serial: u32,
+    index: usize,
+    id: String,
+    op: &'static str,
+}
+
+#[derive(Default)]
+pub(super) struct RowEdits {
+    confirm: Option<Target>,
+    pending: Option<(Target, Instant)>,
+    failed: Option<Target>,
+    token: u32,
+}
+
+impl RowEdits {
+    pub(super) fn cancel(&mut self) -> bool {
+        self.confirm.take().is_some()
+    }
+
+    pub(super) fn decorate(
+        &self,
+        line: gpui::Stateful<Div>,
+        source: &'static str,
+        serial: u32,
+        index: usize,
+        item: &SearchTrack,
+        cx: &Context<Player>,
+    ) -> gpui::Stateful<Div> {
+        let colors = crate::theme::palette(cx);
+        use SaveState::*;
+        let (op, label, tip) = match item.save {
+            Some(Ready | Failed) => ("add", "+", "Добавить в мою музыку"),
+            Some(Saved | RemoveFailed) => ("remove", "−", "Удалить из моей музыки"),
+            Some(Removed | RestoreFailed) => ("restore", "↶", "Восстановить в моей музыке"),
+            Some(Saving | Removing | Restoring) => return line.child("…"),
+            Some(SavedReadonly) => return line.child("✓"),
+            None if item.is_artist && !matches!(source, "search_header" | "library") => {
+                return line;
+            }
+            None if item.is_artist && item.followed => (
+                "unsubscribe",
+                "Отписаться",
+                "Отписаться от исполнителя в VK",
+            ),
+            None if item.is_artist && item.followable => (
+                "subscribe",
+                "Подписаться",
+                "Подписаться на исполнителя в VK",
+            ),
+            None if item.is_artist => {
+                return line.child(
+                    div()
+                        .flex_none()
+                        .text_size(px(12.))
+                        .text_color(rgb(colors.muted))
+                        .child("Подписка недоступна"),
+                );
+            }
+            None if item.restricted => {
+                return line.child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(rgb(colors.muted))
+                        .child("Только слушать"),
+                );
+            }
+            None if item.followable => (
+                "follow",
+                if source == "album" {
+                    "+  Альбом в мою музыку"
+                } else {
+                    "+  Добавить"
+                },
+                if item.is_album {
+                    "Добавить альбом в мою музыку"
+                } else {
+                    "Добавить плейлист в мою музыку"
+                },
+            ),
+            None if matches!(source, "search" | "search_header" | "artist_albums") => {
+                return line.child(
+                    div()
+                        .flex_none()
+                        .text_size(px(13.))
+                        .text_color(rgb(colors.mark))
+                        .child("✓  В моей музыке"),
+                );
+            }
+            None if item.removable && item.editable => {
+                ("discard", "Удалить", "Удалить свой плейлист")
+            }
+            None if item.removable && item.is_album => (
+                "discard",
+                if source == "album" {
+                    "Убрать альбом"
+                } else {
+                    "Убрать"
+                },
+                "Убрать альбом из моей музыки",
+            ),
+            None if item.is_album => return line.child("В моей музыке"),
+            None if item.removable => ("discard", "Убрать", "Убрать плейлист из моей музыки"),
+            _ => return line,
+        };
+        let target = Target {
+            source,
+            serial,
+            index,
+            id: item.track.id.clone(),
+            op,
+        };
+        let busy = self.pending.as_ref().is_some_and(|(t, _)| t == &target);
+        let failed = self.failed.as_ref() == Some(&target);
+        let confirming = self.confirm.as_ref() == Some(&target);
+        let base = |name| {
+            div()
+                .id((name, index))
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .h(px(32.))
+                .rounded(px(9.))
+                .text_size(px(13.))
+                .text_color(rgb(colors.muted))
+                .cursor_pointer()
+        };
+        let line = line.when(failed, |l| {
+            l.child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(rgb(colors.danger))
+                    .child("Ошибка VK"),
+            )
+        });
+        if busy {
+            return line.child(
+                base("row-busy")
+                    .w(px(32.))
+                    .child("…")
+                    .on_click(|_, _, cx| cx.stop_propagation()),
+            );
+        }
+        if confirming {
+            let question = if op == "unsubscribe" {
+                "Отписаться?"
+            } else if op == "remove" {
+                "Удалить трек?"
+            } else if item.editable {
+                "Удалить плейлист?"
+            } else if item.is_album {
+                "Убрать альбом?"
+            } else {
+                "Убрать плейлист?"
+            };
+            return line.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .flex_none()
+                    .child(div().text_size(px(13.)).child(question))
+                    .child(
+                        base("row-yes")
+                            .px(px(10.))
+                            .bg(rgb(colors.warning))
+                            .text_color(rgb(colors.danger))
+                            .hover(|style| style.bg(rgb(colors.stroke)))
+                            .child("Да")
+                            .on_click(cx.listener(move |p, _, _, cx| {
+                                cx.stop_propagation();
+                                if p.edits.confirm.as_ref() == Some(&target) {
+                                    p.edit_row(target.clone(), cx);
+                                }
+                            })),
+                    )
+                    .child(
+                        base("row-no")
+                            .px(px(8.))
+                            .hover(|style| {
+                                style.bg(rgb(colors.stroke)).text_color(rgb(colors.text))
+                            })
+                            .child("Отмена")
+                            .on_click(cx.listener(|p, _, _, cx| {
+                                cx.stop_propagation();
+                                p.edits.cancel();
+                                cx.notify();
+                            })),
+                    )
+                    .id(("confirmation", index))
+                    .on_click(|_, _, cx| cx.stop_propagation()),
+            );
+        }
+        let button = base("row-library")
+            .tooltip(move |_, cx| cx.new(|_| ControlHint(tip)).into())
+            .hover(|style| {
+                style
+                    .bg(rgb(colors.tint_hover))
+                    .text_color(rgb(colors.text))
+            })
+            .on_click(cx.listener(move |p, _, window, cx| {
+                cx.stop_propagation();
+                if p.edits.pending.is_some() {
+                    return;
+                }
+                p.remove_confirmation = None;
+                if matches!(op, "discard" | "remove" | "unsubscribe") {
+                    p.edits.confirm = Some(target.clone());
+                    window.focus(&p.focus, cx);
+                } else {
+                    p.edit_row(target.clone(), cx);
+                }
+                cx.notify();
+            }));
+        line.child(match label {
+            "+" | "−" => button
+                .w(px(32.))
+                .rounded_full()
+                .bg(rgb(colors.tint))
+                .child(sign(label == "+", colors.mark)),
+            "↶" => button
+                .w(px(32.))
+                .rounded_full()
+                .bg(rgb(colors.tint))
+                .text_size(px(19.))
+                .child(label),
+            _ if matches!(op, "follow" | "subscribe") => button
+                .px(px(12.))
+                .bg(rgb(colors.tint))
+                .text_color(rgb(colors.mark))
+                .child(label),
+            _ => button.px(px(10.)).bg(rgb(colors.stroke)).child(label),
+        })
+    }
+}
+
+impl Player {
+    fn edit_row(&mut self, target: Target, cx: &mut Context<Self>) {
+        let e = &mut self.edits;
+        if e.pending.is_some() {
+            return;
+        }
+        e.confirm = None;
+        e.failed = None;
+        e.token = e.token.wrapping_add(1);
+        if self.browser.as_ref().is_some_and(|b| {
+            b.edit_row(
+                e.token,
+                target.source,
+                target.serial,
+                target.index,
+                &target.id,
+                target.op,
+            )
+            .is_ok()
+        }) {
+            e.pending = Some((target, Instant::now()));
+        } else {
+            e.failed = Some(target);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn poll_edits(&mut self, cx: &mut Context<Self>) {
+        if self
+            .queue_pending
+            .as_ref()
+            .is_some_and(|(_, time)| time.elapsed() > Duration::from_secs(12))
+        {
+            self.queue_pending = None;
+            self.queue_failed = true;
+            cx.notify();
+        }
+        if let Some((_, time)) = self.edits.pending.as_ref()
+            && (time.elapsed() > Duration::from_secs(20)
+                || !self
+                    .browser
+                    .as_ref()
+                    .is_some_and(|b| b.read_row(self.edits.token).is_ok()))
+        {
+            self.receive_edit(self.edits.token, None, cx);
+        }
+    }
+
+    pub(super) fn receive_edit(
+        &mut self,
+        token: u32,
+        result: Option<RowResult>,
+        cx: &mut Context<Self>,
+    ) {
+        if token != self.edits.token || matches!(&result,Some(r) if r.state==SearchState::Loading) {
+            return;
+        }
+        let Some((target, _)) = self.edits.pending.take() else {
+            return;
+        };
+        if let Some(r) = result
+            && r.state == SearchState::Ready
+        {
+            if matches!(target.op, "subscribe" | "unsubscribe") {
+                if let Some(item) = r.album {
+                    self.artist_changed(&item, cx);
+                    self.search.update_collection(item);
+                }
+            } else if matches!(target.op, "discard" | "follow") {
+                if matches!(target.source, "search" | "search_header" | "artist_albums") {
+                    if let Some(item) = r.album {
+                        self.collection_changed(&item, cx);
+                        self.search.update_collection(item);
+                    }
+                } else if self.catalog.serial == target.serial {
+                    self.update_album(r.album, true, cx);
+                }
+            } else if let Some(save) = r.save {
+                if target.source == "library"
+                    && r.album.is_some()
+                    && self.catalog.serial == target.serial
+                {
+                    self.update_album(r.album, false, cx);
+                }
+                self.sync_rows(&target.id, r.library_id.as_deref(), save);
+                if let Some(t) = &mut self.playback.track
+                    && t.id.as_ref() == Some(&target.id)
+                {
+                    t.save = save;
+                }
+                if target.source == "search" {
+                    self.catalog_changed(cx);
+                }
+                self.sample_playback();
+            }
+        } else {
+            self.edits.failed = Some(target);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn sync_rows(&mut self, id: &str, library_id: Option<&str>, save: SaveState) {
+        for row in self.search.all_rows().chain(&mut self.catalog.tracks) {
+            if row.save.is_some()
+                && (row.track.id == id
+                    || row.library_id.as_deref().unwrap_or(&row.track.id)
+                        == library_id.unwrap_or(id))
+            {
+                row.save = Some(save);
+                if row.track.id == id && library_id.is_some() {
+                    row.library_id = library_id.map(str::to_owned);
+                }
+            }
+        }
+    }
+}
