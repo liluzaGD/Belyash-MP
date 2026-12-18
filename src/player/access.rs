@@ -398,7 +398,7 @@ impl Player {
         }
     }
 
-    pub(super) fn access_screen(&self, _: &Window, cx: &Context<Self>) -> Div {
+    pub(super) fn access_screen(&self, window: &Window, cx: &Context<Self>) -> Div {
         use AccessAction::*;
         let c = palette(cx);
         if self.access == Access::Authorizing {
@@ -407,14 +407,10 @@ impl Player {
                 .relative()
                 .flex()
                 .flex_col()
-                .bg(linear_gradient(
-                    150.,
-                    linear_color_stop(rgb(c.tint), 0.),
-                    linear_color_stop(rgb(c.background), 0.72),
-                ))
+                .bg(rgb(c.background))
                 .text_color(rgb(c.text))
-                .font_family("Segoe UI")
-                .text_size(px(14.))
+                .font_family(FONT_FAMILY)
+                .text_size(type_size::BODY)
                 .track_focus(&self.focus)
                 .on_key_down(cx.listener(|p, event: &gpui::KeyDownEvent, window, cx| {
                     if !event.is_held
@@ -435,7 +431,7 @@ impl Player {
                         .px(px(23.))
                         .child(div().w(px(180.)).flex().child(button(
                             "cancel-login",
-                            "←  Назад",
+                            "Назад",
                             Action::Access(Cancel),
                             false,
                             cx,
@@ -451,7 +447,7 @@ impl Player {
                                 .child(
                                     div()
                                         .font_weight(FontWeight::SEMIBOLD)
-                                        .text_size(px(16.))
+                                        .text_size(type_size::BODY)
                                         .child("Вход через VK"),
                                 ),
                         )
@@ -460,7 +456,7 @@ impl Player {
                                 .w(px(180.))
                                 .flex()
                                 .justify_end()
-                                .text_size(px(13.))
+                                .text_size(type_size::META)
                                 .text_color(rgb(c.muted))
                                 .child("Официальная форма VK"),
                         ),
@@ -471,106 +467,160 @@ impl Player {
 
         let guest = self.access == Access::Guest;
         let clearing = self.settings.logout == Logout::Clearing;
+        let login = guest && !clearing && !self.updates.busy();
+        let compact =
+            window.viewport_size().width < px(960.) || window.viewport_size().height < px(640.);
+        let edge = if compact { 248. } else { 318. };
         let detail = if self.access == Access::Checking {
             "Проверяем вход в VK…"
         } else if clearing {
             "Удаляем данные входа VK…"
+        } else if self.updates.busy() {
+            "Обновляем плеер…"
         } else {
-            "Войди через VK, чтобы открыть свою музыку и плейлисты. Плеер сохранит сеанс на этом компьютере."
+            "Слушай любимые треки из VK, собирай плейлисты и открывай новых исполнителей."
         };
-        let action = |id, label, action, selected| {
-            button(id, label, Action::Access(action), selected, cx)
-                .h(px(40.))
-                .justify_center()
-        };
-        let mut card = div()
-            .w(px(466.))
+        let mut content = div()
             .flex()
             .flex_col()
-            .items_center()
-            .gap(px(10.))
-            .px(px(30.))
-            .py(px(24.))
-            .rounded(px(24.))
-            .bg(rgb(c.panel))
-            .border_1()
-            .border_color(rgb(c.stroke))
-            .child(self.app_logo(60.))
+            .flex_1()
+            .min_w(px(0.))
+            .gap(px(14.))
             .child(
                 div()
-                    .text_size(px(24.))
+                    .text_size(type_size::DISPLAY)
+                    .line_height(px(50.))
                     .font_weight(FontWeight::BOLD)
-                    .child(TITLE),
+                    .child(SHORT_NAME),
             )
             .child(
                 div()
-                    .text_center()
-                    .w_full()
-                    .text_color(rgb(c.muted))
+                    .text_size(type_size::LEAD)
+                    .line_height(px(25.))
+                    .text_color(rgb(c.secondary))
                     .child(detail),
             )
             .when_some(self.login_error, |v, message| {
                 v.child(
                     div()
-                        .text_center()
-                        .w_full()
+                        .px(px(14.))
+                        .py(px(10.))
+                        .rounded(px(tokens::R_XS))
+                        .bg(rgb(c.warning))
                         .text_color(rgb(c.danger))
                         .child(message),
                 )
             });
-
-        if guest && !clearing && !self.updates.busy() {
-            card = card
-                .child(action("login", "Войти через VK", Login, true).w_full())
-                .child(
-                    div()
-                        .text_size(px(13.))
-                        .text_center()
-                        .w_full()
-                        .text_color(rgb(c.muted))
-                        .child("Пароль и коды вводятся только на официальной форме VK."),
-                );
+        if login {
+            let enter = button("login", "Войти через VK", Action::Access(Login), true, cx)
+                .w_full()
+                .h(px(50.))
+                .mt(px(10.))
+                .text_size(type_size::LEAD)
+                .gap(px(12.))
+                .child(Icon::Forward.render(20., c.on_action));
+            // Measure the actual target, independent of status messages and card layout.
+            #[cfg(test)]
+            let enter = div()
+                .w_full()
+                .child(enter)
+                .on_children_prepainted(|bounds, _, _| {
+                    if let Some(b) = bounds.first() {
+                        TEST_LOGIN_CENTER.with(|point| point.set(Some(b.center())));
+                    }
+                });
+            content = content.child(enter);
             if self.store.exists() {
-                card = card.child(
+                content = content.child(
                     div()
                         .w_full()
                         .flex()
                         .gap(px(8.))
-                        .child(action("retry-login", "Повторить вход", Retry, false).flex_1())
-                        .child(action("forget-login", "Забыть сеанс", Forget, false).flex_1()),
+                        .child(
+                            button(
+                                "retry-login",
+                                "Повторить вход",
+                                Action::Access(Retry),
+                                false,
+                                cx,
+                            )
+                            .flex_1(),
+                        )
+                        .child(
+                            button(
+                                "forget-login",
+                                "Забыть сеанс",
+                                Action::Access(Forget),
+                                false,
+                                cx,
+                            )
+                            .flex_1(),
+                        ),
                 );
             }
+            content = content.child(div().flex().items_start().gap(px(9.)).text_color(rgb(c.muted))
+                .child(Icon::Lock.render(16., c.muted).mt(px(2.)))
+                .child(div().flex_1().min_w(px(0.)).text_size(type_size::META).line_height(px(21.))
+                    .child("Вход через официальную форму VK.\nСеанс сохранится на этом компьютере.")));
         }
         if guest && !clearing {
-            card = card.children(self.update_prompt(cx));
+            content = content.children(self.update_prompt(cx));
         }
-        #[cfg(test)]
-        let card = card.on_children_prepainted(|bounds, _, _| {
-            if let Some(b) = bounds.get(3) {
-                TEST_LOGIN_CENTER.with(|point| point.set(Some(b.center())));
-            }
-        });
-        div()
+        let card = div()
             .flex()
-            .flex_col()
-            .size_full()
+            .flex_none()
             .items_center()
-            .justify_center()
-            .bg(linear_gradient(
-                150.,
-                linear_color_stop(rgb(c.tint), 0.),
-                linear_color_stop(rgb(c.background), 0.72),
-            ))
-            .text_color(rgb(c.text))
-            .font_family("Segoe UI")
-            .text_size(px(14.))
-            .track_focus(&self.focus)
+            .w_full()
+            .max_w(px(if compact { 740. } else { 896. }))
+            .px(px(if compact { 36. } else { 56. }))
+            .py(px(if compact { 32. } else { 54. }))
+            .gap(px(if compact { 40. } else { 68. }))
+            .rounded(px(tokens::R_XL))
+            .bg(rgb(c.panel))
+            .child(
+                vinyl(edge, self.app_logo(edge * 0.21))
+                    .rounded_full()
+                    .shadow(vec![
+                        gpui::BoxShadow::new(px(0.), px(0.), rgba(0x0f98d92e).into())
+                            .blur_radius(px(48.)),
+                        gpui::BoxShadow::new(px(0.), px(12.), rgba(0x00000077).into())
+                            .blur_radius(px(24.)),
+                    ]),
+            )
+            .child(content);
+        div()
+            .size_full()
             .relative()
-            .overflow_hidden()
-            .when_some(self.snow.as_ref(), |v, snow| {
-                v.child(snow.clone()).child(winter::lights())
-            })
-            .child(card)
+            .bg(rgb(c.background))
+            .text_color(rgb(c.text))
+            .font_family(FONT_FAMILY)
+            .text_size(type_size::BODY)
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(move |p, event: &gpui::KeyDownEvent, w, cx| {
+                if login
+                    && !event.is_held
+                    && matches!(event.keystroke.key.as_str(), "enter" | "return")
+                {
+                    p.act(Action::Access(Login), w, cx);
+                    cx.stop_propagation();
+                }
+            }))
+            .when_some(self.snow.as_ref(), |v, snow| v.child(snow.clone()))
+            .child(
+                div()
+                    .id("login-scroll")
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .smooth_scroll(&self.login_scroll)
+                    .px(px(30.))
+                    .py(px(38.))
+                    .child(div().flex_1())
+                    .child(card.with_animation("login-card", motion::entrance(), motion::reveal))
+                    .child(div().flex_1()),
+            )
+            .when(self.snow.is_some(), |v| v.child(winter::lights()))
     }
 }
 
@@ -604,89 +654,84 @@ fn login_open_cancel_reopen() {
     let profile = dir.join("WebView2");
     let success = Rc::new(Cell::new(false));
     let passed = success.clone();
-    gpui_platform::application()
-        .with_quit_mode(QuitMode::LastWindowClosed)
-        .run(move |cx| {
-            let opening = cx.open_window(
-                WindowOptions {
-                    show: true,
-                    focus: false,
-                    window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
-                        None,
-                        size(px(1000.), px(670.)),
-                        cx,
-                    ))),
-                    titlebar: Some(TitlebarOptions {
-                        title: Some("Belyash · Login Test".into()),
-                        ..Default::default()
-                    }),
+    application().run(move |cx| {
+        let opening = cx.open_window(
+            WindowOptions {
+                show: true,
+                focus: false,
+                window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                    None,
+                    size(px(1000.), px(670.)),
+                    cx,
+                ))),
+                titlebar: Some(TitlebarOptions {
+                    title: Some("Belyash · Login Test".into()),
                     ..Default::default()
-                },
-                move |window, cx| {
-                    cx.new(|cx| {
-                        let mut player = Player::with_store(window, cx, store);
-                        player.profile = Some(profile);
-                        player
-                    })
-                },
-            );
-            let timer = cx.background_executor().clone();
-            cx.spawn(async move |cx| {
-                let handle = opening.await.unwrap();
-                cx.update(|cx| cx.activate(true));
-                let _ = handle.update(cx, |_, w, cx| {
-                    w.activate_window();
-                    cx.notify();
-                });
-                timer.timer(Duration::from_millis(850)).await;
-                let mut opens = 0;
-                let mut waiting = false;
-                for _ in 0..80 {
-                    timer.timer(Duration::from_millis(120)).await;
-                    let Ok(stop) = handle.update(cx, |p, w, cx| {
-                        if !waiting && p.access == Access::Guest {
-                            if p.snow.is_none() {
-                                // Exercise the animated login screen in every season.
-                                p.snow = Some(cx.new(|_| winter::Snow::new()));
-                                cx.notify();
-                                return false;
-                            }
-                            let Some(pt) = TEST_LOGIN_CENTER.with(Cell::take) else {
-                                return false;
-                            };
-                            post_login_click(w, pt);
-                            waiting = true;
-                        } else if waiting
-                            && p.access == Access::Authorizing
-                            && p.login_view.is_some()
-                        {
-                            p.layout_login(w);
-                            p.act(Action::Access(AccessAction::Cancel), w, cx);
-                            if p.access != Access::Guest || p.login_view.is_some() {
-                                return true;
-                            }
-                            opens += 1;
-                            waiting = false;
-                            if opens == 2 {
-                                passed.set(true);
-                                return true;
-                            }
-                        } else if waiting && p.access == Access::Guest && p.login_error.is_some() {
-                            eprintln!("Login view returned an error");
+                }),
+                ..Default::default()
+            },
+            move |window, cx| {
+                cx.new(|cx| {
+                    let mut player = Player::with_store(window, cx, store);
+                    player.profile = Some(profile);
+                    player
+                })
+            },
+        );
+        let timer = cx.background_executor().clone();
+        cx.spawn(async move |cx| {
+            let handle = opening.await.unwrap();
+            cx.update(|cx| cx.activate(true));
+            let _ = handle.update(cx, |_, w, cx| {
+                w.activate_window();
+                cx.notify();
+            });
+            timer.timer(Duration::from_millis(850)).await;
+            let mut opens = 0;
+            let mut waiting = false;
+            for _ in 0..80 {
+                timer.timer(Duration::from_millis(120)).await;
+                let Ok(stop) = handle.update(cx, |p, w, cx| {
+                    if !waiting && p.access == Access::Guest {
+                        if p.snow.is_none() {
+                            // Exercise the animated login screen in every season.
+                            p.snow = Some(cx.new(|_| winter::Snow::new()));
+                            cx.notify();
+                            return false;
+                        }
+                        let Some(pt) = TEST_LOGIN_CENTER.with(Cell::take) else {
+                            return false;
+                        };
+                        post_login_click(w, pt);
+                        waiting = true;
+                    } else if waiting && p.access == Access::Authorizing && p.login_view.is_some() {
+                        p.layout_login(w);
+                        p.act(Action::Access(AccessAction::Cancel), w, cx);
+                        if p.access != Access::Guest || p.login_view.is_some() {
                             return true;
                         }
-                        false
-                    }) else {
-                        break;
-                    };
-                    if stop {
-                        break;
+                        opens += 1;
+                        waiting = false;
+                        if opens == 2 {
+                            passed.set(true);
+                            return true;
+                        }
+                    } else if waiting && p.access == Access::Guest && p.login_error.is_some() {
+                        eprintln!("Login view returned an error");
+                        return true;
                     }
+                    false
+                }) else {
+                    break;
+                };
+                if stop {
+                    break;
                 }
-                let _ = handle.update(cx, |_, w, _| w.remove_window());
-            })
-            .detach();
-        });
+            }
+            let _ = handle.update(cx, |_, w, _| w.remove_window());
+        })
+        .detach();
+    });
     for _ in 0..40 {
         if std::fs::remove_dir_all(&dir).is_ok() {
             break;

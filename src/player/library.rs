@@ -2,7 +2,7 @@ use super::search::{request_art, track_line};
 use super::*;
 use crate::playback::{SearchResponse, SearchState, SearchTrack};
 use crate::search_input::SearchInput;
-use gpui::{Entity, UniformListScrollHandle};
+use gpui::Entity;
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(super) enum Section {
     Mine,
@@ -17,6 +17,15 @@ pub(super) enum Section {
 }
 
 impl Section {
+    fn icon(self) -> Icon {
+        match self {
+            Self::Albums => Icon::Album,
+            Self::Artists => Icon::Artist,
+            Self::Lists => Icon::Queue,
+            _ => Icon::Music,
+        }
+    }
+
     fn source(self) -> &'static str {
         match self {
             Self::Mine | Self::Create | Self::Add => "mine",
@@ -29,12 +38,28 @@ impl Section {
         }
     }
 
-    fn picking(self) -> bool {
+    pub(super) fn picking(self) -> bool {
         matches!(self, Self::Create | Self::Add)
     }
 
     fn directory(self) -> bool {
         matches!(self, Self::Lists | Self::Albums)
+    }
+
+    fn count_label(self, count: usize) -> String {
+        let forms = match self {
+            Self::Albums => ["альбом", "альбома", "альбомов"],
+            Self::Lists => ["плейлист", "плейлиста", "плейлистов"],
+            Self::Artists => ["подписка", "подписки", "подписок"],
+            _ => ["трек", "трека", "треков"],
+        };
+        let form = match (count % 100, count % 10) {
+            (11..=14, _) => 2,
+            (_, 1) => 0,
+            (_, 2..=4) => 1,
+            _ => 2,
+        };
+        format!("{count} {}", forms[form])
     }
 
     fn playable(self) -> bool {
@@ -53,13 +78,13 @@ pub(super) enum CatalogAction {
 }
 
 pub(super) struct Catalog {
-    section: Section,
+    pub(super) section: Section,
     state: SearchState,
     pub(super) serial: u32,
     pub(super) album: SearchTrack,
     pub(super) tracks: Vec<SearchTrack>,
     visible: Vec<usize>,
-    scroll: UniformListScrollHandle,
+    scroll: motion::ListScroll,
     filter: Entity<SearchInput>,
     name: Entity<SearchInput>,
     description: Entity<SearchInput>,
@@ -71,8 +96,7 @@ pub(super) struct Catalog {
 
 impl Catalog {
     pub(super) fn new(cx: &mut Context<Player>) -> Self {
-        let filter =
-            cx.new(|cx| SearchInput::with_placeholder("Фильтр по названию или исполнителю", cx));
+        let filter = cx.new(|cx| SearchInput::with_placeholder("Фильтр по трекам", cx));
         let name = cx.new(|cx| SearchInput::with_placeholder("Название плейлиста", cx));
         let description =
             cx.new(|cx| SearchInput::with_placeholder("Описание · необязательно", cx));
@@ -100,6 +124,14 @@ impl Catalog {
             notice: None,
             dirty: false,
         }
+    }
+
+    pub(super) fn focus_filter(&self, window: &mut Window, cx: &mut App) -> bool {
+        if self.saving || self.state != SearchState::Ready {
+            return false;
+        }
+        window.focus(&self.filter.read(cx).focus.clone(), cx);
+        true
     }
 
     fn refilter(&mut self, cx: &App) {
@@ -352,9 +384,13 @@ impl Player {
             Show(next) => {
                 self.catalog.filter.update(cx, |f, cx| {
                     f.set_placeholder(if next == Artists {
-                        "Фильтр по имени исполнителя"
+                        "Фильтр по исполнителям"
+                    } else if next == Lists {
+                        "Фильтр по плейлистам"
+                    } else if next == Albums {
+                        "Фильтр по альбомам"
                     } else {
-                        "Фильтр по названию или исполнителю"
+                        "Фильтр по трекам"
                     });
                     f.clear(window, cx);
                 });
@@ -380,7 +416,7 @@ impl Player {
                     Show(Album)
                 } else if section == Album && self.catalog.album.is_album {
                     Show(Albums)
-                } else if section == Albums || matches!(section, Album | Create) {
+                } else if matches!(section, Album | Create) {
                     Show(Lists)
                 } else {
                     return;
@@ -479,11 +515,7 @@ impl Player {
         cx.notify();
     }
 
-    fn catalog_row(
-        &mut self,
-        visible: usize,
-        cx: &mut Context<Self>,
-    ) -> Option<gpui::Stateful<Div>> {
+    fn catalog_row(&mut self, visible: usize, cx: &mut Context<Self>) -> Option<Animated> {
         let c = &mut self.catalog;
         let serial = c.serial;
         let index = *c.visible.get(visible)?;
@@ -500,10 +532,10 @@ impl Player {
             player.catalog.tracks.get_mut(index)
         });
         let (active, icon) = if c.section.directory() || c.section == Section::Artists {
-            (false, "\u{e76c}")
+            (false, Icon::Open)
         } else if c.section.picking() {
             let selected = c.selected.contains(&row.track.id);
-            (selected, if selected { "\u{e73e}" } else { "\u{e710}" })
+            (selected, if selected { Icon::Saved } else { Icon::Add })
         } else {
             let playing = self
                 .playback
@@ -511,14 +543,7 @@ impl Player {
                 .as_ref()
                 .and_then(|track| track.id.as_ref())
                 == Some(&row.track.id);
-            (
-                playing,
-                if playing && self.playback.playing {
-                    "\u{e769}"
-                } else {
-                    "\u{e768}"
-                },
-            )
+            (playing, Icon::playback(playing && self.playback.playing))
         };
         let line = track_line(index, row, active, icon, c.section.playable(), cx);
         let line = if c.section.picking() {
@@ -542,24 +567,13 @@ impl Player {
                 .h(px(36.))
                 .when(window.viewport_size().width < px(900.), |b| b.px(px(7.)))
                 .justify_center()
-                .text_size(px(13.))
         };
         let input = |field: &Entity<SearchInput>| {
-            div()
-                .flex()
+            input_frame(colors, &field.read(cx).focus, window, false)
                 .flex_1()
-                .min_w(px(0.))
-                .items_center()
-                .h(px(40.))
-                .bg(rgb(colors.panel))
-                .border_1()
-                .border_color(rgb(if field.read(cx).focus.is_focused(window) {
-                    colors.mark
-                } else {
-                    colors.stroke
-                }))
-                .rounded(px(10.))
-                .px(px(12.))
+                .when(field == &c.filter, |frame| {
+                    frame.child(Icon::Search.render(20., colors.muted))
+                })
                 .child(field.clone())
         };
         let row = || div().flex().items_center().flex_none().gap(px(7.));
@@ -567,7 +581,7 @@ impl Player {
             div()
                 .flex_1()
                 .min_w(px(0.))
-                .text_size(px(18.))
+                .text_size(type_size::LEAD)
                 .text_ellipsis()
                 .font_weight(FontWeight::SEMIBOLD)
                 .child(label)
@@ -621,56 +635,62 @@ impl Player {
         } else if section == Album {
             body = body.child(
                 row()
-                    .child(if c.album.is_album {
-                        ctl("album-back", "← Альбомы", Show(Albums), false)
-                    } else {
-                        ctl("album-back", "← Плейлисты", Show(Lists), false)
-                    })
+                    .child(
+                        button(
+                            "album-back",
+                            if c.album.is_album {
+                                "Альбомы"
+                            } else {
+                                "Плейлисты"
+                            },
+                            Action::Catalog(Show(if c.album.is_album { Albums } else { Lists })),
+                            false,
+                            cx,
+                        )
+                        .h(px(36.)),
+                    )
                     .child(title(c.album.track.title.clone()))
+                    .when(c.album.is_album && c.state == SearchState::Ready, |r| {
+                        r.child(self.edits.decorate(
+                            row().id("album-action").animated(),
+                            "album",
+                            c.serial,
+                            0,
+                            &c.album,
+                            cx,
+                        ))
+                    })
                     .when(c.album.editable, |r| {
-                        r.child(ctl("add-tracks", "+  Треки", Show(Add), true))
+                        r.child(ctl("add-tracks", "Треки", Show(Add), true))
                     }),
             );
-        } else {
+        } else if !matches!(section, General | Explore) {
             body = body.child(
-                row()
-                    .child(ctl("mine", "Мои треки", Show(Mine), section == Mine))
-                    .child(ctl("lists", "Плейлисты", Show(Lists), section.directory()))
-                    .child(ctl(
-                        "followed-artists",
-                        "Исполнители",
-                        Show(Artists),
-                        section == Artists,
-                    ))
-                    .child(ctl("general", "Для вас", Show(General), section == General))
-                    .child(ctl("explore", "Обзор", Show(Explore), section == Explore))
-                    .child(div().flex_1())
-                    .when(section == Lists || section == Mine, |r| {
-                        r.child(ctl("new-list", "+  Плейлист", Show(Create), true))
+                row().gap(px(8.)).children(
+                    [
+                        ("mine", "Мои треки", Mine),
+                        ("lists", "Плейлисты", Lists),
+                        ("own-albums", "Альбомы", Albums),
+                        ("followed-artists", "Исполнители", Artists),
+                    ]
+                    .into_iter()
+                    .map(|(id, label, tab)| {
+                        pill(
+                            id,
+                            label,
+                            tab.icon(),
+                            Action::Catalog(Show(tab)),
+                            section == tab,
+                            cx,
+                        )
                     }),
-            );
-        }
-        if section.directory() {
-            body = body.child(
-                row()
-                    .child(ctl(
-                        "own-lists",
-                        "Плейлисты и подписки",
-                        Show(Lists),
-                        section == Lists,
-                    ))
-                    .child(ctl(
-                        "own-albums",
-                        "Альбомы",
-                        Show(Albums),
-                        section == Albums,
-                    )),
+                ),
             );
         }
         if let Some(message) = c.notice {
             body = body.child(
                 div()
-                    .text_size(px(13.))
+                    .text_size(type_size::META)
                     .text_color(rgb(colors.mark))
                     .child(message),
             );
@@ -690,6 +710,11 @@ impl Player {
                     .items_center()
                     .justify_center()
                     .gap(px(14.))
+                    .child(if c.state == SearchState::Failed {
+                        Icon::Warning.render(32., colors.danger)
+                    } else {
+                        Icon::Loading.render(32., colors.muted)
+                    })
                     .child(div().text_color(rgb(colors.muted)).child(message))
                     .when(c.state == SearchState::Failed, |r| {
                         r.child(ctl("retry-list", "Обновить", Refresh, true))
@@ -699,41 +724,38 @@ impl Player {
         let count = c.visible.len();
         let label = if section.picking() {
             format!("Выбрано  {}", c.selected.len())
-        } else if section == Albums {
-            format!("Альбомы  {count}")
-        } else if section == Lists {
-            format!("Плейлисты  {count}")
-        } else if section == Artists {
-            format!("Подписки  {count}")
+        } else if count != c.tracks.len() {
+            format!("{count} из {}", c.tracks.len())
         } else {
-            format!("Треки  {count}")
+            section.count_label(count)
         };
         body = body.child(
             row()
-                .gap(px(12.))
+                .gap(px(10.))
                 .child(
                     input(&c.filter).when(!c.filter.read(cx).text.is_empty(), |r| {
-                        r.child(ctl("clear-filter", "×", Clear, false).text_size(px(19.)))
+                        r.child(
+                            ctl("clear-filter", "", Clear, false)
+                                .size(px(30.))
+                                .px(px(0.))
+                                .tooltip(|_, cx| {
+                                    cx.new(|_| transport::ControlHint("Очистить фильтр")).into()
+                                }),
+                        )
                     }),
                 )
                 .child(
                     div()
                         .text_color(rgb(colors.muted))
-                        .text_size(px(13.))
+                        .text_size(type_size::META)
                         .child(label),
                 )
-                .when(section == Album && c.album.is_album, |r| {
-                    r.child(self.edits.decorate(
-                        row().id("album-action"),
-                        "album",
-                        c.serial,
-                        0,
-                        &c.album,
-                        cx,
-                    ))
-                })
                 .when(section.playable() && count > 0, |r| {
-                    r.child(ctl("start-list", "Слушать", Play, true))
+                    r.child(
+                        ctl("start-list", "Слушать", Play, true)
+                            .h(px(42.))
+                            .px(px(18.)),
+                    )
                 }),
         );
         if count == 0 {
@@ -742,7 +764,7 @@ impl Player {
             } else if section == Albums {
                 "В твоей музыке пока нет альбомов"
             } else if section == Lists {
-                "Пока нет плейлистов. Создай первый кнопкой «+ Плейлист»."
+                "Пока нет плейлистов. Нажми «Плейлист», чтобы создать первый."
             } else if section == Artists {
                 "Здесь появятся исполнители, на которых ты подпишешься в VK"
             } else if section == Album && c.album.is_album {
@@ -758,10 +780,36 @@ impl Player {
                 div()
                     .flex_1()
                     .flex()
+                    .flex_col()
                     .items_center()
                     .justify_center()
+                    .gap(px(12.))
                     .text_color(rgb(colors.muted))
-                    .child(empty),
+                    .child(
+                        if !c.filter.read(cx).text.is_empty() {
+                            Icon::Search
+                        } else {
+                            section.icon()
+                        }
+                        .render(32., colors.muted),
+                    )
+                    .child(div().text_center().child(empty))
+                    .when(!c.filter.read(cx).text.is_empty(), |v| {
+                        v.child(ctl("reset-filter", "Сбросить фильтр", Clear, false))
+                    })
+                    .when(
+                        c.filter.read(cx).text.is_empty()
+                            && matches!(section, Artists | Albums | Mine),
+                        |v| {
+                            v.child(button(
+                                "find-music",
+                                "Перейти к поиску",
+                                Action::Show(Page::Search),
+                                false,
+                                cx,
+                            ))
+                        },
+                    ),
             );
         }
         body.child(
@@ -774,10 +822,18 @@ impl Player {
                         .collect::<Vec<_>>()
                 }),
             )
-            .track_scroll(&c.scroll)
+            .smooth_scroll(&c.scroll)
             .flex_1()
             .min_h(px(0.))
             .w_full(),
         )
     }
+}
+
+#[test]
+fn library_counts_use_the_right_noun_form() {
+    assert_eq!(Section::Artists.count_label(1), "1 подписка");
+    assert_eq!(Section::Albums.count_label(23), "23 альбома");
+    assert_eq!(Section::Lists.count_label(112), "112 плейлистов");
+    assert_eq!(Section::General.count_label(0), "0 треков");
 }

@@ -7,7 +7,24 @@ use crate::playback::Repeat;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
-pub const SWATCHES: [(u32, &str); 8] = [
+pub(crate) mod tokens;
+
+/// Logical pixels before the Windows display scale is applied.
+/// Keep the same reading sizes in compact windows. Adjust spacing instead.
+pub mod type_size {
+    use gpui::{Pixels, px};
+
+    pub const META: Pixels = px(14.);
+    pub const CONTROL: Pixels = px(15.);
+    pub const BODY: Pixels = px(16.);
+    pub const LEAD: Pixels = px(18.);
+    pub const SECTION: Pixels = px(22.);
+    pub const PAGE: Pixels = px(28.);
+    pub const DISPLAY: Pixels = px(40.);
+}
+
+pub const SWATCHES: [(u32, &str); 9] = [
+    (tokens::BRAND_BLUE, "Лазурный"),
     (0xcbb7ff, "Сиреневый"),
     (0x84b0ff, "Синий"),
     (0x54d7ef, "Голубой"),
@@ -80,25 +97,46 @@ impl Settings {
     }
 
     pub fn palette(self) -> Palette {
-        let (background, panel, stroke, text, muted, disabled, hover, danger) = if self.light {
-            (
-                0xffffff, 0xf5f6fa, 0xdfe1e9, 0x191a23, 0x575c6c, 0x85899a, 0xeff0f5, 0xb51e41,
-            )
-        } else {
-            (
-                0x000000, 0x15151a, 0x30313c, 0xf6f4ff, 0xb2b1c2, 0x808196, 0x282932, 0xffa1b5,
-            )
-        };
+        let (background, panel, elevated, stroke, text, secondary, muted, disabled, hover, danger) =
+            if self.light {
+                (
+                    0xffffff, 0xf6f6f7, 0xe9eaed, 0xd4d5da, 0x131313, 0x353535, 0x57595f, 0x75767b,
+                    0xdfe1e6, 0xa62225,
+                )
+            } else {
+                (
+                    tokens::BG_PAGE,
+                    tokens::BG_SURFACE,
+                    tokens::BG_ELEV,
+                    tokens::BG_DIVIDER,
+                    tokens::FG_PRIMARY,
+                    tokens::FG_SECONDARY,
+                    tokens::FG_TERTIARY,
+                    tokens::FG_MUTED,
+                    0x262626,
+                    tokens::ALERT_FG,
+                )
+            };
         let accent = self.accent;
-        // Keep the user's exact button color. Derive a legible shade for links and sliders.
+        let standard = accent == tokens::BRAND_BLUE && !self.light;
+        let success = if self.light {
+            0x12663c
+        } else {
+            tokens::SUCCESS_FG
+        };
+        // Exact user color for the swatch and progress, contrast-adjusted for text.
         let ink = if luminance(accent) > 0.179 {
             0x000000
         } else {
             0xffffff
         };
-        let mut mark = accent;
+        let mut mark = if standard {
+            tokens::BRAND_BLUE_LIGHT
+        } else {
+            accent
+        };
         for _ in 0..12 {
-            if contrast(mark, panel) >= 5.2 {
+            if contrast(mark, elevated) >= 5.2 {
                 break;
             }
             mark = mix(mark, text, 0.12);
@@ -106,8 +144,10 @@ impl Settings {
         Palette {
             background,
             panel,
+            elevated,
             stroke,
             text,
+            secondary,
             muted,
             disabled,
             hover,
@@ -115,13 +155,43 @@ impl Settings {
             accent,
             ink,
             mark,
-            tint: mix(panel, mark, 0.14),
-            tint_hover: mix(panel, mark, 0.23),
-            selection: mix(background, mark, 0.33),
-            accent_hover: mix(accent, if ink == 0xffffff { 0 } else { 0xffffff }, 0.18),
-            gradient_start: mix(panel, mark, 0.16),
-            gradient_end: mix(panel, mark, 0.62),
-            warning: mix(panel, danger, 0.12),
+            success,
+            action: if self.light {
+                tokens::ACTION_FG
+            } else {
+                tokens::ACTION_BG
+            },
+            on_action: if self.light {
+                tokens::ACTION_BG
+            } else {
+                tokens::ACTION_FG
+            },
+            action_hover: if self.light { 0x333333 } else { 0xd4d4d4 },
+            active_bg: mix(panel, success, 0.12),
+            active_border: mix(panel, success, 0.45),
+            tonal: if standard {
+                tokens::BRAND_BLUE_DEEP
+            } else {
+                mix(panel, mark, 0.18)
+            },
+            on_tonal: if standard {
+                tokens::BRAND_BLUE_SOFT
+            } else {
+                mark
+            },
+            tint: mix(panel, accent, 0.14),
+            tint_hover: mix(panel, accent, 0.23),
+            progress: if contrast(accent, stroke) >= 3. {
+                accent
+            } else {
+                mark
+            },
+            selection: mix(elevated, mark, 0.33),
+            warning: if self.light {
+                0xffe6e3
+            } else {
+                mix(panel, tokens::DANGER_BG, 0.25)
+            },
         }
     }
 }
@@ -177,9 +247,17 @@ pub struct Palette {
     pub tint: u32,
     pub tint_hover: u32,
     pub selection: u32,
-    pub accent_hover: u32,
-    pub gradient_start: u32,
-    pub gradient_end: u32,
+    pub action: u32,
+    pub on_action: u32,
+    pub action_hover: u32,
+    pub elevated: u32,
+    pub secondary: u32,
+    pub success: u32,
+    pub active_bg: u32,
+    pub active_border: u32,
+    pub tonal: u32,
+    pub on_tonal: u32,
+    pub progress: u32,
     pub warning: u32,
 }
 
@@ -239,6 +317,24 @@ mod tests {
         assert!(prefs.light && prefs.winter && !prefs.shuffle);
         assert_eq!(prefs.accent, 123456);
         assert_eq!(prefs.repeat, Repeat::None);
+    }
+
+    #[test]
+    fn default_theme_keeps_actions_distinct_from_the_accent() {
+        let p = Settings::default().palette();
+        assert_eq!((p.background, p.panel, p.elevated), (0, 0x131313, 0x1f1f1f));
+        assert_eq!((p.action, p.on_action), (0xffffff, 0x131313));
+        assert_eq!((p.progress, p.mark), (0x0f98d9, 0x8bceff));
+        for light in [true, false] {
+            let p = Settings {
+                light,
+                ..Settings::default()
+            }
+            .palette();
+            assert!(contrast(p.action, p.on_action) >= 4.5);
+            assert!(contrast(p.success, p.active_bg) >= 4.5);
+            assert!(contrast(p.muted, p.elevated) >= 4.5);
+        }
     }
 
     #[test]

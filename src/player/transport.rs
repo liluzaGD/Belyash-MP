@@ -1,5 +1,9 @@
 use super::*;
 
+// Reserve equal space on both sides so the play button stays centered.
+const SIDE_MIN: Pixels = px(224.);
+pub(super) const VOLUME_LABEL_WIDTH: Pixels = px(42.);
+
 pub(super) struct ControlHint(pub(super) &'static str);
 
 impl Render for ControlHint {
@@ -7,48 +11,48 @@ impl Render for ControlHint {
         let colors = crate::theme::palette(cx);
         div()
             .bg(rgb(colors.stroke))
-            .rounded(px(7.))
+            .rounded(px(tokens::R_XS))
             .px(px(10.))
             .py(px(6.))
-            .font_family("Segoe UI")
-            .text_size(px(13.))
+            .font_family(FONT_FAMILY)
+            .text_size(type_size::META)
             .text_color(rgb(colors.text))
             .child(self.0)
     }
 }
 
-fn library_shortcut(state: SaveState) -> (&'static str, &'static str, Option<Action>) {
+fn library_shortcut(state: SaveState) -> (Icon, &'static str, Option<Action>) {
     use SaveState::*;
     match state {
         Ready | Failed => (
-            "+",
+            Icon::Add,
             "Добавить в мою музыку",
             Some(Action::Library(LibraryAction::Add)),
         ),
         Saved | RemoveFailed => (
-            "−",
+            Icon::Saved,
             "Удалить из моей музыки",
             Some(Action::AskRemove(LibrarySlot::Transport)),
         ),
         Removed | RestoreFailed => (
-            "↶",
+            Icon::Restore,
             "Восстановить в моей музыке",
             Some(Action::Library(LibraryAction::Restore)),
         ),
-        Saving => ("…", "Добавляем…", None),
-        Removing => ("…", "Удаляем…", None),
-        Restoring => ("…", "Восстанавливаем…", None),
-        SavedReadonly => ("✓", "В моей музыке · удаление недоступно", None),
-        Unavailable => ("+", "Добавление недоступно", None),
+        Saving => (Icon::Pending, "Добавляем…", None),
+        Removing => (Icon::Pending, "Удаляем…", None),
+        Restoring => (Icon::Pending, "Восстанавливаем…", None),
+        SavedReadonly => (Icon::Saved, "В моей музыке · удаление недоступно", None),
+        Unavailable => (Icon::Add, "Добавление недоступно", None),
     }
 }
 
-fn repeat_icon(mode: Option<Repeat>) -> (&'static str, &'static str) {
+fn repeat_icon(mode: Option<Repeat>) -> (Icon, &'static str) {
     match mode {
-        Some(Repeat::None) => ("\u{e8ee}", "Включить повтор плейлиста"),
-        Some(Repeat::Queue) => ("\u{e8ee}", "Повтор плейлиста · переключить на один трек"),
-        Some(Repeat::Audio) => ("\u{e8ed}", "Повтор трека · выключить повтор"),
-        None => ("\u{e8ee}", "Повтор недоступен"),
+        Some(Repeat::None) => (Icon::Repeat, "Включить повтор плейлиста"),
+        Some(Repeat::Queue) => (Icon::Repeat, "Повтор плейлиста · переключить на один трек"),
+        Some(Repeat::Audio) => (Icon::RepeatOne, "Повтор трека · выключить повтор"),
+        None => (Icon::Repeat, "Повтор недоступен"),
     }
 }
 
@@ -56,6 +60,10 @@ fn repeat_icon(mode: Option<Repeat>) -> (&'static str, &'static str) {
 #[test]
 fn transport_buttons_use_the_current_library_state() {
     use SaveState::*;
+    assert_eq!(library_shortcut(Ready).0, Icon::Add);
+    assert_eq!(library_shortcut(Saved).0, Icon::Saved);
+    assert_eq!(library_shortcut(Removed).0, Icon::Restore);
+    assert_eq!(library_shortcut(Saving).0, Icon::Pending);
     assert!(matches!(
         library_shortcut(Ready).2,
         Some(Action::Library(LibraryAction::Add))
@@ -71,96 +79,59 @@ fn transport_buttons_use_the_current_library_state() {
     for state in [Saving, Removing, Restoring, SavedReadonly, Unavailable] {
         assert!(library_shortcut(state).2.is_none());
     }
-    assert_ne!(
-        repeat_icon(Some(Repeat::Audio)).0,
-        repeat_icon(Some(Repeat::Queue)).0
-    );
+}
+
+#[test]
+fn transport_icons_reflect_playback() {
+    assert_eq!(Icon::playback(true), Icon::Pause);
+    assert_eq!(Icon::playback(false), Icon::Play);
+    assert_eq!(repeat_icon(Some(Repeat::Audio)).0, Icon::RepeatOne);
+    assert_eq!(repeat_icon(Some(Repeat::Queue)).0, Icon::Repeat);
+    assert_eq!(speaker(0.), Icon::Muted);
+    assert_eq!(speaker(0.1), Icon::VolumeQuiet);
+    assert_eq!(speaker(0.5), Icon::VolumeLow);
+    assert_eq!(speaker(1.), Icon::VolumeHigh);
 }
 
 fn bar_icon(
     id: &'static str,
-    glyph: &'static str,
+    icon: Icon,
     hint: &'static str,
     action: Option<Action>,
     active: bool,
     cx: &Context<Player>,
-) -> gpui::Stateful<Div> {
-    let colors = crate::theme::palette(cx);
+) -> Animated {
+    let colors = palette(cx);
+    let color = match icon {
+        _ if action.is_none() => colors.disabled,
+        Icon::Saved => colors.success,
+        Icon::Add | Icon::Restore => colors.mark,
+        _ if active => colors.mark,
+        _ => colors.muted,
+    };
     div()
         .id(id)
+        .animated()
         .flex_none()
         .flex()
         .items_center()
         .justify_center()
         .size(px(36.))
-        .rounded_full()
-        .font_family(CONTROL_FONT)
-        .text_size(px(18.))
-        .text_color(rgb(if action.is_some() {
-            colors.muted
-        } else {
-            colors.disabled
-        }))
-        .when(active, |el| {
-            el.bg(rgb(colors.tint)).text_color(rgb(colors.mark))
-        })
+        .rounded(px(10.))
+        .when(active, |el| el.bg(rgb(colors.tint)))
         .tooltip(move |_, cx| cx.new(|_| ControlHint(hint)).into())
         .when_some(action, |el, action| {
             el.cursor_pointer()
-                .hover(move |style| {
-                    style
-                        .bg(rgb(if active {
-                            colors.tint_hover
-                        } else {
-                            colors.stroke
-                        }))
-                        .text_color(rgb(colors.text))
+                .smooth_hover(move |style| {
+                    style.bg(rgb(if active {
+                        colors.tint_hover
+                    } else {
+                        colors.stroke
+                    }))
                 })
                 .on_click(cx.listener(move |player, _, window, cx| player.act(action, window, cx)))
         })
-        .child(if matches!(glyph, "+" | "−") {
-            sign(
-                glyph == "+",
-                if action.is_some() {
-                    colors.mark
-                } else {
-                    colors.muted
-                },
-            )
-            .into_any_element()
-        } else {
-            glyph.into_any_element()
-        })
-}
-
-// Center both strokes geometrically, independent of the text baseline.
-pub(super) fn sign(plus: bool, color: u32) -> Div {
-    div()
-        .relative()
-        .flex_none()
-        .size(px(14.))
-        .child(
-            div()
-                .absolute()
-                .left(px(0.))
-                .top(px(6.))
-                .w(px(14.))
-                .h(px(2.))
-                .rounded_full()
-                .bg(rgb(color)),
-        )
-        .when(plus, |el| {
-            el.child(
-                div()
-                    .absolute()
-                    .left(px(6.))
-                    .top(px(0.))
-                    .w(px(2.))
-                    .h(px(14.))
-                    .rounded_full()
-                    .bg(rgb(color)),
-            )
-        })
+        .child(icon.render(22., color))
 }
 
 fn slider_at(bar: Bounds<Pixels>, x: Pixels) -> f64 {
@@ -190,15 +161,15 @@ fn drag_volume_rounds_to_percent_and_clamps_outside_the_slider() {
     assert_eq!(volume_at(bar, px(95.)), 1.);
 }
 
-fn speaker(volume: f64) -> &'static str {
+fn speaker(volume: f64) -> Icon {
     if volume <= 0. {
-        "\u{e74f}"
+        Icon::Muted
     } else if volume < 0.34 {
-        "\u{e993}"
+        Icon::VolumeQuiet
     } else if volume < 0.67 {
-        "\u{e994}"
+        Icon::VolumeLow
     } else {
-        "\u{e995}"
+        Icon::VolumeHigh
     }
 }
 
@@ -238,14 +209,34 @@ impl Player {
 
     fn transport_track(&self, cx: &Context<Self>) -> Div {
         let colors = crate::theme::palette(cx);
-        let left = div().flex_1().min_w(px(0.)).flex().overflow_hidden();
+        let left = div().flex_1().min_w(SIDE_MIN).flex().overflow_hidden();
         let Some(track) = &self.playback.track else {
-            return left;
+            return left
+                .items_center()
+                .gap(px(12.))
+                .child(
+                    div()
+                        .size(px(50.))
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .bg(rgb(colors.elevated))
+                        .rounded(px(tokens::R_XS))
+                        .text_color(rgb(colors.muted))
+                        .child(Icon::Music.render(24., colors.muted)),
+                )
+                .child(
+                    div()
+                        .text_size(type_size::BODY)
+                        .text_color(rgb(colors.muted))
+                        .child("Трек не выбран"),
+                );
         };
         let title = links::title(
             div()
                 .text_ellipsis()
-                .text_size(px(14.))
+                .text_size(type_size::BODY)
                 .font_weight(FontWeight::SEMIBOLD),
             &track.title,
             track.id.as_deref(),
@@ -264,9 +255,8 @@ impl Player {
                             true,
                             cx,
                         )
-                        .h(px(26.))
-                        .px(px(8.))
-                        .text_size(px(12.)),
+                        .h(px(32.))
+                        .px(px(8.)),
                     )
                     .child(
                         button(
@@ -276,9 +266,8 @@ impl Player {
                             false,
                             cx,
                         )
-                        .h(px(26.))
-                        .px(px(8.))
-                        .text_size(px(12.)),
+                        .h(px(32.))
+                        .px(px(8.)),
                     ),
             );
         }
@@ -288,35 +277,40 @@ impl Player {
             SaveState::RestoreFailed => Some("Не восстановлено"),
             _ => None,
         };
-        let (glyph, hint, action) = library_shortcut(track.save);
+        let (icon, hint, action) = library_shortcut(track.save);
         let action = action.filter(|_| track.id.is_some());
         left.items_center()
-            .gap(px(12.))
+            .gap(px(10.))
             .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_w(px(0.))
-                    .max_w(px(165.))
+                album_cover(self.cover.clone(), 54., colors)
+                    .id("bar-cover")
+                    .animated()
+                    .hover_effect(|el, t| el.opacity(1. - 0.2 * t))
+                    .cursor_pointer()
+                    .tooltip(|_, cx| cx.new(|_| ControlHint("Сейчас играет")).into())
+                    .on_click(
+                        cx.listener(|p, _, w, cx| p.act(Action::Show(Page::NowPlaying), w, cx)),
+                    ),
+            )
+            .child(
+                ui::track_labels()
+                    .max_w(px(264.))
                     .child(title)
                     .child(links::artists(
-                        div().text_size(px(12.)).text_color(rgb(if error.is_some() {
-                            colors.danger
-                        } else {
-                            colors.muted
-                        })),
+                        div()
+                            .text_size(type_size::META)
+                            .text_color(rgb(if error.is_some() {
+                                colors.danger
+                            } else {
+                                colors.muted
+                            })),
                         error.unwrap_or(&track.artist),
                         &track.credits,
                         track.id.as_deref().filter(|_| error.is_none()),
                         cx,
                     )),
             )
-            .child(
-                bar_icon("bar-library", glyph, hint, action, action.is_some(), cx)
-                    .font_family("Segoe UI")
-                    .text_size(px(22.)),
-            )
+            .child(bar_icon("bar-library", icon, hint, action, false, cx))
     }
 
     pub(super) fn transport(&self, cx: &Context<Self>) -> Div {
@@ -344,38 +338,21 @@ impl Player {
             .h(px(TRANSPORT))
             .flex_none()
             .flex()
-            .flex_col()
-            .justify_center()
-            .gap(px(7.))
-            .px(px(25.))
-            .border_t_1()
-            .border_color(rgb(colors.stroke))
+            .items_center()
+            .px(px(20.))
+            .rounded(px(tokens::R_LG))
             .bg(rgb(colors.panel))
+            .gap(px(12.))
+            .child(self.transport_track(cx))
             .child(
                 div()
                     .flex()
+                    .flex_col()
                     .items_center()
-                    .gap(px(11.))
-                    .text_size(px(12.))
-                    .text_color(rgb(colors.muted))
-                    .child(div().w(px(42.)).child(elapsed))
-                    .child(
-                        level_bar(
-                            "seek",
-                            position / playback.duration.max(0.001),
-                            playback.can_seek,
-                            cx,
-                        )
-                        .flex_1(),
-                    )
-                    .child(div().w(px(42.)).text_right().child(duration)),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(12.))
-                    .child(self.transport_track(cx))
+                    .gap(px(3.))
+                    .w(relative(0.39))
+                    .max_w(px(600.))
+                    .min_w(px(246.))
                     .child(
                         div()
                             .flex()
@@ -384,7 +361,7 @@ impl Player {
                             .gap(px(7.))
                             .child(bar_icon(
                                 "shuffle",
-                                "\u{e8b1}",
+                                Icon::Shuffle,
                                 shuffle_hint,
                                 playback
                                     .shuffled
@@ -394,7 +371,7 @@ impl Player {
                             ))
                             .child(transport_button(
                                 "previous",
-                                "\u{e892}",
+                                Icon::Previous,
                                 Control::Previous,
                                 playback.can_skip,
                                 false,
@@ -402,11 +379,7 @@ impl Player {
                             ))
                             .child(transport_button(
                                 "play",
-                                if playback.playing {
-                                    "\u{e769}"
-                                } else {
-                                    "\u{e768}"
-                                },
+                                Icon::playback(playback.playing),
                                 Control::Toggle,
                                 playback.can_toggle,
                                 true,
@@ -414,7 +387,7 @@ impl Player {
                             ))
                             .child(transport_button(
                                 "next",
-                                "\u{e893}",
+                                Icon::Next,
                                 Control::Next,
                                 playback.can_skip,
                                 false,
@@ -430,58 +403,100 @@ impl Player {
                             )),
                     )
                     .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(184.))
+                        ui::numeric_label()
                             .flex()
-                            .justify_end()
                             .items_center()
-                            .gap(px(7.))
+                            .w_full()
+                            .gap(px(8.))
+                            .text_color(rgb(colors.muted))
+                            .child(div().min_w(px(44.)).flex_none().child(elapsed))
                             .child(
-                                bar_icon(
-                                    "bar-lyrics",
-                                    "\u{e720}",
-                                    if self.lyrics.open {
-                                        "Закрыть текст"
-                                    } else {
-                                        "Текст песни"
-                                    },
-                                    playback.track.as_ref().map(|_| Action::ToggleLyrics),
-                                    self.lyrics.open,
+                                level_bar(
+                                    "seek",
+                                    position / playback.duration.max(0.001),
+                                    playback.can_seek,
                                     cx,
                                 )
-                                .size(px(32.)),
-                            )
-                            .children(playback.volume.map(|_| {
-                                bar_icon(
-                                    "mute",
-                                    speaker(volume),
-                                    if volume > 0. {
-                                        "Выключить звук"
-                                    } else {
-                                        "Включить звук"
-                                    },
-                                    Some(Action::Mute),
-                                    false,
-                                    cx,
-                                )
-                                .size(px(32.))
-                            }))
-                            .child(
-                                level_bar("volume", volume, playback.volume.is_some(), cx)
-                                    .w(px(66.)),
+                                .flex_1(),
                             )
                             .child(
                                 div()
-                                    .w(px(33.))
+                                    .min_w(px(44.))
+                                    .flex_none()
                                     .text_right()
-                                    .text_size(px(11.))
-                                    .text_color(rgb(colors.muted))
-                                    .child(playback.volume.map_or_else(
-                                        || "—".into(),
-                                        |value| format!("{}%", (value * 100.).round() as u32),
-                                    )),
+                                    .child(duration),
                             ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(SIDE_MIN)
+                    .flex()
+                    .justify_end()
+                    .items_center()
+                    .gap(px(5.))
+                    .child(
+                        bar_icon(
+                            "bar-lyrics",
+                            Icon::Lyrics,
+                            if self.lyrics.open {
+                                "Закрыть текст"
+                            } else {
+                                "Текст песни"
+                            },
+                            playback.track.as_ref().map(|_| Action::ToggleLyrics),
+                            self.lyrics.open,
+                            cx,
+                        )
+                        .size(px(32.)),
+                    )
+                    .child(
+                        bar_icon(
+                            "bar-queue",
+                            Icon::Queue,
+                            if self.queue.is_some()
+                                && self.page == Page::NowPlaying
+                                && !self.lyrics.open
+                            {
+                                "Закрыть очередь"
+                            } else {
+                                "Открыть очередь"
+                            },
+                            playback.track.as_ref().map(|_| Action::ToggleQueue),
+                            self.page == Page::NowPlaying
+                                && self.queue.is_some()
+                                && !self.lyrics.open,
+                            cx,
+                        )
+                        .size(px(32.)),
+                    )
+                    .children(playback.volume.map(|_| {
+                        bar_icon(
+                            "mute",
+                            speaker(volume),
+                            if volume > 0. {
+                                "Выключить звук"
+                            } else {
+                                "Включить звук"
+                            },
+                            Some(Action::Mute),
+                            false,
+                            cx,
+                        )
+                        .size(px(32.))
+                    }))
+                    .child(level_bar("volume", volume, playback.volume.is_some(), cx).w(px(66.)))
+                    .child(
+                        ui::numeric_label()
+                            .w(VOLUME_LABEL_WIDTH)
+                            .flex_none()
+                            .text_right()
+                            .text_color(rgb(colors.muted))
+                            .child(playback.volume.map_or_else(
+                                || "—".into(),
+                                |value| format!("{}%", (value * 100.).round() as u32),
+                            )),
                     ),
             )
     }
@@ -489,15 +504,15 @@ impl Player {
 
 fn transport_button(
     id: &'static str,
-    label: &'static str,
+    icon: Icon,
     control: Control,
     enabled: bool,
     primary: bool,
     cx: &Context<Player>,
-) -> gpui::Stateful<Div> {
+) -> Animated {
     let colors = crate::theme::palette(cx);
     let color = if enabled && primary {
-        colors.ink
+        colors.on_action
     } else if enabled {
         colors.text
     } else {
@@ -505,27 +520,36 @@ fn transport_button(
     };
     div()
         .id(id)
+        .animated()
         .flex()
         .items_center()
         .justify_center()
         .rounded_full()
-        .size(px(if primary { 49. } else { 40. }))
-        .font_family(CONTROL_FONT)
-        .text_size(px(20.))
-        .text_color(rgb(color))
+        .size(px(if primary { 46. } else { 38. }))
         .when(primary, |element| {
             element.bg(rgb(if enabled {
-                colors.accent
+                colors.action
             } else {
                 colors.stroke
             }))
         })
+        .tooltip(move |_, cx| {
+            cx.new(|_| {
+                ControlHint(match control {
+                    Control::Previous => "Предыдущий трек",
+                    Control::Next => "Следующий трек",
+                    _ if icon == Icon::Pause => "Пауза  ·  Пробел",
+                    _ => "Воспроизвести  ·  Пробел",
+                })
+            })
+            .into()
+        })
         .when(enabled, |element| {
             element
                 .cursor_pointer()
-                .hover(move |style| {
+                .smooth_hover(move |style| {
                     style.bg(rgb(if primary {
-                        colors.accent_hover
+                        colors.action_hover
                     } else {
                         colors.stroke
                     }))
@@ -534,15 +558,13 @@ fn transport_button(
                     player.act(Action::Playback(control), window, cx)
                 }))
         })
-        .child(label)
+        .hover_effect(move |el, t| {
+            let edge = if primary { 25. } else { 23. };
+            el.child(icon.render(edge + if enabled { 2. * t } else { 0. }, color))
+        })
 }
 
-fn level_bar(
-    id: &'static str,
-    value: f64,
-    enabled: bool,
-    cx: &Context<Player>,
-) -> gpui::Stateful<Div> {
+fn level_bar(id: &'static str, value: f64, enabled: bool, cx: &Context<Player>) -> Animated {
     let colors = crate::theme::palette(cx);
     let bounds = Rc::new(Cell::new(Bounds::<Pixels>::default()));
     let bar_bounds = bounds.clone();
@@ -557,34 +579,41 @@ fn level_bar(
                 bar_bounds.set(*child);
             }
         })
-        .child(
-            div()
-                .w_full()
-                .h(px(4.))
-                .rounded_full()
-                .bg(rgb(colors.stroke))
-                .relative()
-                .child(
-                    div()
-                        .w(relative(value.clamp(0., 1.) as f32))
-                        .h_full()
-                        .rounded_full()
-                        .bg(rgb(colors.mark)),
-                )
-                .when(enabled, |el| {
-                    el.child(
-                        div()
-                            .absolute()
-                            .left(relative(value.clamp(0., 1.) as f32))
-                            .ml(px(-5.))
-                            .top(px(-3.))
-                            .size(px(10.))
-                            .rounded_full()
-                            .bg(rgb(colors.mark)),
-                    )
-                }),
-        )
         .id(id)
+        .animated()
+        .hover_effect(move |el, hover| {
+            let t = if enabled { hover } else { 0. };
+            let height = 6. + t * 2.;
+            let thumb = 10. + t * 4.;
+            let ratio = relative(value.clamp(0., 1.) as f32);
+            el.child(
+                div()
+                    .w_full()
+                    .h(px(height))
+                    .rounded_full()
+                    .bg(rgb(colors.stroke))
+                    .relative()
+                    .child(
+                        div()
+                            .w(ratio)
+                            .h_full()
+                            .rounded_full()
+                            .bg(rgb(colors.progress)),
+                    )
+                    .when(enabled, |bar| {
+                        bar.child(
+                            div()
+                                .absolute()
+                                .left(ratio)
+                                .ml(px(-thumb / 2.))
+                                .top(px((height - thumb) / 2.))
+                                .size(px(thumb))
+                                .rounded_full()
+                                .bg(rgb(colors.progress)),
+                        )
+                    }),
+            )
+        })
         .when(enabled, |element| {
             element.cursor_pointer().on_mouse_down(
                 gpui::MouseButton::Left,

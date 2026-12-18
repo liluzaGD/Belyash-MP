@@ -45,15 +45,19 @@ impl Transfer {
         };
         div()
             .w_full()
-            .h(px(5.))
+            .h(px(6.))
             .rounded_full()
             .bg(rgb(c.stroke))
             .child(
                 div()
                     .h_full()
-                    .w(relative(fraction))
                     .rounded_full()
-                    .bg(rgb(c.mark)),
+                    .bg(rgb(c.progress))
+                    .with_spring(
+                        "download-progress",
+                        gpui::SpringAnimation::new(motion::HOVER).to(fraction),
+                        |v, t| v.w(relative(t)),
+                    ),
             )
     }
 }
@@ -296,14 +300,13 @@ impl Player {
             .gap(px(7.))
             .mb(px(10.))
             .p(px(9.))
-            .rounded(px(12.))
+            .rounded(px(tokens::R_SM))
             .bg(rgb(c.tint))
-            .text_size(px(13.))
+            .text_size(type_size::META)
             .text_center()
             .text_color(rgb(c.mark));
         let small = |id, label, action, selected| {
             button(id, label, Action::Update(action), selected, cx)
-                .text_size(px(13.))
                 .h(px(32.))
                 .px(px(8.))
         };
@@ -339,7 +342,7 @@ impl Player {
                 )
                 .child(
                     div()
-                        .text_size(px(12.))
+                        .text_size(type_size::META)
                         .text_color(rgb(if state.error.is_some() {
                             c.danger
                         } else {
@@ -352,6 +355,8 @@ impl Player {
                         .flex()
                         .items_center()
                         .gap(px(4.))
+                        .flex_wrap()
+                        .justify_center()
                         .child(small(
                             "update-get",
                             if state.error.is_some() {
@@ -434,7 +439,7 @@ impl Player {
                         .child(
                             div()
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_size(px(15.))
+                                .text_size(type_size::BODY)
                                 .child(format!(
                                     "{SHORT_NAME} v{}",
                                     crate::updates::display_version(CURRENT)
@@ -442,7 +447,7 @@ impl Player {
                         )
                         .child(
                             div()
-                                .text_size(px(13.))
+                                .text_size(type_size::META)
                                 .text_color(rgb(if state.error.is_some() {
                                     c.danger
                                 } else {
@@ -452,7 +457,7 @@ impl Player {
                         )
                         .children(state.repo.as_ref().map(|repo| {
                             div()
-                                .text_size(px(12.))
+                                .text_size(type_size::META)
                                 .text_color(rgb(c.muted))
                                 .text_ellipsis()
                                 .child(format!("github.com/{}", repo.slug()))
@@ -471,24 +476,15 @@ impl Player {
                         .items_center()
                         .gap(px(6.))
                         .child(
-                            div()
-                                .flex()
-                                .flex_1()
-                                .min_w(px(0.))
-                                .items_center()
-                                .rounded(px(9.))
-                                .border_1()
-                                .border_color(rgb(
-                                    if state.field.read(cx).focus.is_focused(window) {
-                                        c.mark
-                                    } else {
-                                        c.stroke
-                                    },
-                                ))
-                                .bg(rgb(c.background))
-                                .h(px(38.))
-                                .px(px(10.))
-                                .child(state.field.clone()),
+                            input_frame(
+                                c,
+                                &state.field.read(cx).focus,
+                                window,
+                                state.field_error.is_some(),
+                            )
+                            .flex_1()
+                            .h(px(40.))
+                            .child(state.field.clone()),
                         )
                         .child(button(
                             "update-cancel",
@@ -507,7 +503,7 @@ impl Player {
                 )
                 .child(
                     div()
-                        .text_size(px(12.))
+                        .text_size(type_size::META)
                         .text_color(rgb(if state.field_error.is_some() {
                             c.danger
                         } else {

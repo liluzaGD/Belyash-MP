@@ -9,7 +9,7 @@ fn link(
     artist: Option<&str>,
     index: usize,
     cx: &Context<Player>,
-) -> gpui::Stateful<Div> {
+) -> Animated {
     let colors = crate::theme::palette(cx);
     let track = track.to_owned();
     let artist = artist.map(str::to_owned);
@@ -21,10 +21,21 @@ fn link(
     };
     label
         .id((key, index))
+        .animated()
         .max_w_full()
         .min_w(px(0.))
         .cursor_pointer()
-        .hover(|style| style.text_color(rgb(colors.mark)).underline())
+        .smooth_hover(|style| style.text_color(rgb(colors.mark)))
+        .hover_effect(move |mut label, t| {
+            if t > 0. {
+                label.text_style().underline = Some(gpui::UnderlineStyle {
+                    thickness: px(1.),
+                    color: Some(rgb(colors.mark).opacity(t).into()),
+                    ..Default::default()
+                });
+            }
+            label
+        })
         .tooltip(move |_, cx| cx.new(|_| transport::ControlHint(hint)).into())
         .child(text.clone())
         .on_click(cx.listener(move |player, _, window, cx| {
@@ -88,7 +99,9 @@ pub(super) fn byline(
 ) -> Div {
     let colors = crate::theme::palette(cx);
     let t = &row.track;
-    let style = div().text_size(px(13.)).text_color(rgb(colors.muted));
+    let style = div()
+        .text_size(type_size::META)
+        .text_color(rgb(colors.muted));
     if let Some(note) = &row.credit_note {
         return artists(style, &t.artist, &t.credits, Some(&t.id), cx)
             .child(div().flex_none().child(format!(" · {note}")));

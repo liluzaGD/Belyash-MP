@@ -128,6 +128,7 @@ impl Player {
         self.cover = None;
         self.remove_confirmation = None;
         self.queue = None;
+        self.queue_origin = None;
         self.queue_failed = false;
         self.start_profile_clear(ClearKind::Logout, window, cx);
     }
@@ -148,6 +149,7 @@ impl Player {
         self.slider_drag = None;
         self.remove_confirmation = None;
         self.queue = None;
+        self.queue_origin = None;
         self.queue_failed = false;
         self.queue_scroll = Default::default();
         self.search = Search::new(cx);
@@ -165,11 +167,10 @@ impl Player {
                 .flex_none()
                 .flex_col()
                 .w_full()
-                .rounded(px(15.))
-                .px(px(20.))
+                .rounded(px(tokens::R_MD))
+                .px(px(22.))
                 .border_1()
-                .border_color(rgb(c.stroke))
-                .bg(rgb(c.panel))
+                .border_color(rgb(c.elevated))
         };
         let row = || {
             div()
@@ -179,7 +180,7 @@ impl Player {
                 .gap(px(12.))
                 .py(px(16.))
         };
-        let divider = || div().h(px(1.)).bg(rgb(c.stroke));
+        let divider = || div().h(px(1.)).bg(rgb(c.elevated));
         let label = |title: &'static str, detail: SharedString| {
             div()
                 .flex()
@@ -187,45 +188,45 @@ impl Player {
                 .gap(px(3.))
                 .child(
                     div()
-                        .text_size(px(15.))
+                        .text_size(type_size::BODY)
                         .font_weight(FontWeight::SEMIBOLD)
                         .child(title),
                 )
                 .child(
                     div()
-                        .text_size(px(13.))
+                        .text_size(type_size::META)
                         .text_color(rgb(c.muted))
                         .child(detail),
                 )
         };
         let toggle = |id, name, light| {
-            button(
+            pill(
                 id,
                 name,
+                if light { Icon::Light } else { Icon::Dark },
                 Action::Preference(Preference::Light(light)),
                 prefs.light == light,
                 cx,
             )
             .h(px(34.))
-            .w(px(100.))
+            .w(px(108.))
             .justify_center()
         };
         let themes = div()
             .flex()
-            .gap(px(4.))
-            .p(px(4.))
-            .rounded(px(12.))
-            .bg(rgb(c.background))
+            .gap(px(8.))
             .child(toggle("dark", "Тёмная", false))
             .child(toggle("light", "Светлая", true));
         let winter = div()
             .id("winter-event")
+            .animated()
+            .smooth_hover(|s| s.text_color(rgb(c.text)))
             .flex()
             .items_center()
             .justify_between()
             .gap(px(10.))
             .cursor_pointer()
-            .text_size(px(13.))
+            .text_size(type_size::META)
             .text_color(rgb(c.muted))
             .child(if prefs.winter {
                 "Авто"
@@ -236,17 +237,25 @@ impl Player {
                 div()
                     .flex()
                     .items_center()
-                    .when(prefs.winter, |switch| switch.justify_end())
-                    .w(px(46.))
+                    .w(px(48.))
                     .h(px(26.))
                     .p(px(3.))
                     .rounded_full()
-                    .bg(rgb(if prefs.winter { c.accent } else { c.stroke }))
-                    .child(div().rounded_full().size(px(20.)).bg(rgb(if prefs.winter {
-                        c.ink
-                    } else {
-                        c.muted
-                    }))),
+                    .with_spring(
+                        "winter-switch",
+                        gpui::SpringAnimation::new(motion::HOVER).to(f32::from(prefs.winter)),
+                        move |switch, t| {
+                            switch
+                                .bg(rgb(c.elevated).blend(rgb(c.progress).opacity(t)))
+                                .child(
+                                    div()
+                                        .rounded_full()
+                                        .size(px(20.))
+                                        .ml(px(22. * t))
+                                        .bg(rgb(c.text).blend(rgb(tokens::FG_PRIMARY).opacity(t))),
+                                )
+                        },
+                    ),
             )
             .on_click(cx.listener(move |player, _, window, cx| {
                 player.act(
@@ -257,11 +266,16 @@ impl Player {
             }));
         let swatches = div()
             .flex()
-            .gap(px(6.))
+            .gap(px(if window.viewport_size().width < px(960.) {
+                2.
+            } else {
+                6.
+            }))
             .children(SWATCHES.into_iter().enumerate().map(|(i, (value, name))| {
-                let selected = prefs.accent == value;
+                let selected = c.accent == value;
                 div()
                     .id(("accent", i))
+                    .animated()
                     .size(px(34.))
                     .flex()
                     .items_center()
@@ -270,7 +284,7 @@ impl Player {
                     .rounded_full()
                     .border_2()
                     .border_color(rgb(if selected { c.mark } else { c.panel }))
-                    .hover(|style| style.border_color(rgb(c.text)))
+                    .smooth_hover(|style| style.border_color(rgb(c.text)))
                     .tooltip(move |_, cx| cx.new(|_| transport::ControlHint(name)).into())
                     .child(
                         div()
@@ -280,40 +294,26 @@ impl Player {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .when(selected, |dot| {
-                                dot.font_family(CONTROL_FONT)
-                                    .text_size(px(12.))
-                                    .text_color(rgb(c.ink))
-                                    .child("\u{e73e}")
-                            }),
+                            .when(selected, |dot| dot.child(Icon::Check.render(16., c.ink))),
                     )
                     .on_click(cx.listener(move |player, _, window, cx| {
                         player.act(Action::Preference(Preference::Accent(value)), window, cx)
                     }))
             }));
-        let focused = self.settings.color.read(cx).focus.is_focused(window);
         let field = div()
             .flex()
             .items_center()
             .gap(px(10.))
             .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .w(px(130.))
-                    .h(px(38.))
-                    .px(px(10.))
-                    .bg(rgb(c.background))
-                    .rounded(px(9.))
-                    .border_1()
-                    .border_color(rgb(if self.settings.invalid_color {
-                        c.danger
-                    } else if focused {
-                        c.mark
-                    } else {
-                        c.stroke
-                    }))
-                    .child(self.settings.color.clone()),
+                input_frame(
+                    c,
+                    &self.settings.color.read(cx).focus,
+                    window,
+                    self.settings.invalid_color,
+                )
+                .w(px(140.))
+                .h(px(40.))
+                .child(self.settings.color.clone()),
             )
             .child(
                 button(
@@ -323,7 +323,7 @@ impl Player {
                     true,
                     cx,
                 )
-                .h(px(38.)),
+                .h(px(40.)),
             );
         let account = match self.settings.logout {
             Logout::Confirm => row()
@@ -386,7 +386,7 @@ impl Player {
                 .flex()
                 .flex_col()
                 .flex_1()
-                .overflow_y_scroll()
+                .smooth_scroll(&self.settings_scroll)
                 .pb(px(20.))
                 .gap(px(15.))
                 .child(
@@ -416,12 +416,12 @@ impl Player {
                                         .child(
                                             div()
                                                 .font_weight(FontWeight::SEMIBOLD)
-                                                .text_size(px(15.))
+                                                .text_size(type_size::BODY)
                                                 .child("Свой цвет"),
                                         )
                                         .child(
                                             div()
-                                                .text_size(px(13.))
+                                                .text_size(type_size::META)
                                                 .text_color(rgb(if self.settings.invalid_color {
                                                     c.danger
                                                 } else {
@@ -430,7 +430,7 @@ impl Player {
                                                 .child(if self.settings.invalid_color {
                                                     "Нужны 6 знаков от 0 до 9 или A–F"
                                                 } else {
-                                                    "HEX-код, например #CBB7FF"
+                                                    "HEX-код, например #0F98D9"
                                                 }),
                                         ),
                                 )

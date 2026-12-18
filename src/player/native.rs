@@ -67,7 +67,7 @@ impl Player {
         let generation = self.generation;
         let mut deck = Deck::with_modes(self.preferences.shuffle, self.preferences.repeat);
         deck.restore(client.user_id(), self.store.queue_path(client.user_id()));
-        self.playback = deck.snapshot();
+        self.update_playback(deck.snapshot(), window, cx);
         self.native = Some(Native {
             client,
             generation,
@@ -150,74 +150,80 @@ fn automatic_login_library_and_logout() {
     let cleanup_dir = dir.clone();
     let success = Rc::new(Cell::new(false));
     let passed = success.clone();
-    gpui_platform::application()
-        .with_quit_mode(QuitMode::LastWindowClosed)
-        .run(move |cx| {
-            let opening = cx.open_window(
-                WindowOptions {
-                    show: false,
-                    focus: false,
-                    ..Default::default()
-                },
-                move |window, cx| {
-                    cx.new(|cx| {
-                        let mut player = Player::with_store(window, cx, store);
-                        player.profile = Some(dir);
-                        player
-                    })
-                },
-            );
-            let timer = cx.background_executor().clone();
-            cx.spawn(async move |cx| {
-                let handle = opening.await.unwrap();
-                let mut logout_started = false;
-                for _ in 0..100 {
-                    timer.timer(Duration::from_millis(100)).await;
-                    let Ok(done) = handle.update(cx, |p, w, cx| {
-                        if !logout_started {
-                            let ready = p.access == Access::Active
-                                && p.native.as_ref().is_some_and(|n| n.user_id() == 42)
-                                && p.page == Page::Library
-                                && p.catalog
-                                    .tracks
-                                    .first()
-                                    .is_some_and(|r| r.track.id == "42_67");
-                            if !ready {
-                                return false;
-                            }
-                            assert_eq!(p.playback.position, 26.);
-                            assert!(p.playback.can_seek && !p.playback.playing);
-                            assert_eq!(p.native.as_ref().unwrap().deck.queue().title, "Saved");
-                            let bar =
-                                Bounds::new(gpui::point(px(10.), px(0.)), size(px(400.), px(4.)));
-                            p.slider_drag = Some(SliderDrag::Seek(bar, 0.));
-                            p.drag_slider(px(210.), cx);
-                            assert!(matches!(p.slider_drag, Some(SliderDrag::Seek(_, 0.5))));
-                            assert_eq!(p.native.as_mut().unwrap().deck.snapshot().position, 26.);
-                            p.release_slider(px(310.), cx);
-                            assert_eq!(p.native.as_mut().unwrap().deck.snapshot().position, 90.);
-                            p.act(Action::Show(Page::Settings), w, cx);
-                            p.act(Action::Preference(Preference::AskLogout), w, cx);
-                            p.act(Action::Preference(Preference::Logout), w, cx);
-                            logout_started = true;
+    application().run(move |cx| {
+        let opening = cx.open_window(
+            WindowOptions {
+                show: false,
+                focus: false,
+                ..Default::default()
+            },
+            move |window, cx| {
+                cx.new(|cx| {
+                    let mut player = Player::with_store(window, cx, store);
+                    player.profile = Some(dir);
+                    player
+                })
+            },
+        );
+        let timer = cx.background_executor().clone();
+        cx.spawn(async move |cx| {
+            let handle = opening.await.unwrap();
+            let mut logout_started = false;
+            for _ in 0..100 {
+                timer.timer(Duration::from_millis(100)).await;
+                let Ok(done) = handle.update(cx, |p, w, cx| {
+                    if !logout_started {
+                        let ready = p.access == Access::Active
+                            && p.native.as_ref().is_some_and(|n| n.user_id() == 42)
+                            && p.page == Page::Library
+                            && p.catalog
+                                .tracks
+                                .first()
+                                .is_some_and(|r| r.track.id == "42_67");
+                        if !ready {
                             return false;
                         }
-                        p.access == Access::Guest
-                            && p.native.is_none()
-                            && !p.store.exists()
-                            && p.catalog.tracks.is_empty()
-                    }) else {
-                        break;
-                    };
-                    if done {
-                        passed.set(true);
-                        break;
+                        p.act(Action::ToggleQueue, w, cx);
+                        assert!(p.page == Page::NowPlaying && p.queue.is_some());
+                        p.act(Action::ToggleQueue, w, cx);
+                        assert!(p.page == Page::Library && p.queue.is_none());
+                        p.act(Action::Show(Page::Search), w, cx);
+                        p.act(Action::ToggleQueue, w, cx);
+                        p.act(Action::ToggleQueue, w, cx);
+                        assert!(p.page == Page::Search);
+                        assert!(p.search.input.read(cx).focus.is_focused(w));
+                        assert_eq!(p.playback.position, 26.);
+                        assert!(p.playback.can_seek && !p.playback.playing);
+                        assert_eq!(p.native.as_ref().unwrap().deck.queue().title, "Saved");
+                        let bar = Bounds::new(gpui::point(px(10.), px(0.)), size(px(400.), px(4.)));
+                        p.slider_drag = Some(SliderDrag::Seek(bar, 0.));
+                        p.drag_slider(px(210.), cx);
+                        assert!(matches!(p.slider_drag, Some(SliderDrag::Seek(_, 0.5))));
+                        assert_eq!(p.native.as_mut().unwrap().deck.snapshot().position, 26.);
+                        p.release_slider(px(310.), cx);
+                        assert_eq!(p.native.as_mut().unwrap().deck.snapshot().position, 90.);
+                        p.act(Action::Show(Page::Settings), w, cx);
+                        p.act(Action::Preference(Preference::AskLogout), w, cx);
+                        p.act(Action::Preference(Preference::Logout), w, cx);
+                        logout_started = true;
+                        return false;
                     }
+                    p.access == Access::Guest
+                        && p.native.is_none()
+                        && !p.store.exists()
+                        && p.catalog.tracks.is_empty()
+                }) else {
+                    break;
+                };
+                if done {
+                    passed.set(true);
+                    break;
                 }
-                let _ = handle.update(cx, |_, w, _| w.remove_window());
-            })
-            .detach();
-        });
+            }
+            let _ = handle.update(cx, |_, w, _| w.remove_window());
+        })
+        .detach();
+    });
     for _ in 0..50 {
         if std::fs::remove_dir_all(&cleanup_dir).is_ok() {
             break;

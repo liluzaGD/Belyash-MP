@@ -9,7 +9,7 @@ pub(super) struct Lyrics {
     pub open: bool,
     query: Option<Query>,
     state: State,
-    scroll: gpui::ScrollHandle,
+    scroll: motion::Scroll,
     previous_focus: Option<FocusHandle>,
     task: Option<Task<()>>,
 }
@@ -56,22 +56,20 @@ fn verses(text: &str) -> Vec<Verse> {
 }
 
 impl Lyrics {
-    pub fn scroll_key(&self, key: &str) -> bool {
-        let mut offset = self.scroll.offset();
+    pub fn scroll_key(&self, key: &str, window: &mut Window, cx: &App) -> bool {
         let page = self.scroll.bounds().size.height * 0.85;
-        let bottom = -self.scroll.max_offset().y;
-        offset.y = match key {
-            "up" => offset.y + px(56.),
-            "down" => offset.y - px(56.),
-            "pageup" => offset.y + page,
-            "pagedown" => offset.y - page,
-            "home" => px(0.),
-            "end" => bottom,
+        let delta = match key {
+            "up" => px(56.),
+            "down" => px(-56.),
+            "pageup" => page,
+            "pagedown" => -page,
+            "home" => -self.scroll.destination(),
+            "end" => -self.scroll.max_offset().y - self.scroll.destination(),
             _ => return false,
+        };
+        if delta != px(0.) {
+            self.scroll.by(delta, window, cx);
         }
-        .max(bottom)
-        .min(px(0.));
-        self.scroll.set_offset(offset);
         true
     }
 
@@ -164,8 +162,8 @@ impl Player {
             return div();
         };
         let viewport = window.viewport_size();
-        let edge = ((f32::from(viewport.width) - SIDEBAR) * 0.275)
-            .min(f32::from(viewport.height) - HEADER - TRANSPORT - 194.)
+        let edge = ((f32::from(viewport.width) - sidebar_width(window)) * 0.275)
+            .min(f32::from(viewport.height) - HEADER - TRANSPORT - 240.)
             .clamp(124., 268.);
         let details = div()
             .flex_none()
@@ -178,15 +176,17 @@ impl Player {
                 div()
                     .mt(px(10.))
                     .font_weight(FontWeight::BOLD)
-                    .text_size(px(22.))
+                    .text_size(type_size::SECTION)
                     .line_height(px(27.))
+                    .text_ellipsis()
                     .line_clamp(2)
                     .child(track.title.clone()),
             )
             .child(
                 div()
-                    .text_size(px(15.))
+                    .text_size(type_size::BODY)
                     .text_color(rgb(colors.muted))
+                    .text_ellipsis()
                     .line_clamp(2)
                     .child(track.artist.clone()),
             )
@@ -196,9 +196,9 @@ impl Player {
                     .flex()
                     .items_center()
                     .gap(px(7.))
-                    .text_size(px(13.))
+                    .text_size(type_size::META)
                     .text_color(rgb(colors.mark))
-                    .child(div().font_family(CONTROL_FONT).child("\u{e720}"))
+                    .child(Icon::Lyrics.render(17., colors.mark))
                     .child("Genius"),
             );
         let mut body = div().flex().flex_1().min_w(px(0.)).h_full();
@@ -206,13 +206,12 @@ impl Player {
             body = body.child(
                 div()
                     .id("lyrics-scroll")
-                    .track_scroll(&self.lyrics.scroll)
+                    .smooth_scroll(&self.lyrics.scroll)
                     .h_full()
                     .flex_1()
                     .min_w(px(0.))
                     .flex()
                     .flex_col()
-                    .overflow_y_scroll()
                     .pb(px(50.))
                     .pr(px(10.))
                     .children(verses.iter().enumerate().map(|(i, v)| {
@@ -223,7 +222,7 @@ impl Player {
                                 .mb(px(6.))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(rgb(colors.mark))
-                                .text_size(px(15.))
+                                .text_size(type_size::BODY)
                                 .line_height(px(23.))
                         } else {
                             block
@@ -233,7 +232,11 @@ impl Player {
                                     0.
                                 }))
                                 .font_weight(FontWeight::MEDIUM)
-                                .text_size(px(if edge < 185. { 18. } else { 21. }))
+                                .text_size(if edge < 185. {
+                                    type_size::LEAD
+                                } else {
+                                    type_size::SECTION
+                                })
                                 .line_height(px(if edge < 185. { 28. } else { 33. }))
                         }
                     })),
@@ -321,135 +324,130 @@ fn genius_live_search() {
     let data = dir.clone();
     let passed = Rc::new(Cell::new(false));
     let ok = passed.clone();
-    gpui_platform::application()
-        .with_quit_mode(QuitMode::LastWindowClosed)
-        .run(move |cx| {
-            let opening = cx.open_window(
-                WindowOptions {
-                    show: false,
-                    focus: false,
-                    window_min_size: Some(size(px(820.), px(550.))),
-                    window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
-                        None,
-                        size(px(820.), px(550.)),
-                        cx,
-                    ))),
-                    ..Default::default()
-                },
-                move |w, cx| {
-                    cx.new(|cx| {
-                        let mut p = Player::with_store(
-                            w,
-                            cx,
-                            crate::auth::Store::at(data.join("test.bin")),
-                        );
-                        p.profile = Some(data);
-                        p
-                    })
-                },
-            );
-            let timer = cx.background_executor().clone();
-            cx.spawn(async move |cx| {
-                let handle = opening.await.unwrap();
-                handle
-                    .update(cx, |_, w, _| w.resize(size(px(840.), px(580.))))
+    application().run(move |cx| {
+        let opening = cx.open_window(
+            WindowOptions {
+                show: false,
+                focus: false,
+                window_min_size: Some(size(px(820.), px(550.))),
+                window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                    None,
+                    size(px(820.), px(550.)),
+                    cx,
+                ))),
+                ..Default::default()
+            },
+            move |w, cx| {
+                cx.new(|cx| {
+                    let mut p =
+                        Player::with_store(w, cx, crate::auth::Store::at(data.join("test.bin")));
+                    p.profile = Some(data);
+                    p
+                })
+            },
+        );
+        let timer = cx.background_executor().clone();
+        cx.spawn(async move |cx| {
+            let handle = opening.await.unwrap();
+            handle
+                .update(cx, |_, w, _| w.resize(size(px(840.), px(580.))))
+                .unwrap();
+            let mut step = 0;
+            for _ in 0..510 {
+                timer.timer(Duration::from_millis(100)).await;
+                // Hidden Windows test windows do not get normal paint callbacks.
+                cx.update_window(handle.into(), |_, w, cx| w.draw(cx).clear(cx))
                     .unwrap();
-                let mut step = 0;
-                for _ in 0..510 {
-                    timer.timer(Duration::from_millis(100)).await;
-                    // Hidden Windows test windows do not get normal paint callbacks.
-                    cx.update_window(handle.into(), |_, w, cx| w.draw(cx).clear(cx))
-                        .unwrap();
-                    let done = handle
-                        .update(cx, |p, w, cx| {
-                            if step == 0 {
-                                if p.access != Access::Guest {
-                                    return false;
-                                }
-                                p.access = Access::Active;
-                                p.page = Page::Library;
-                                p.update_playback(
-                                    song("1_1", "Noize MC", "Вселенная бесконечна?"),
-                                    w,
-                                    cx,
-                                );
-                                p.act(Action::ToggleLyrics, w, cx);
-                                step = 1;
+                let done = handle
+                    .update(cx, |p, w, cx| {
+                        if step == 0 {
+                            if p.access != Access::Guest {
                                 return false;
                             }
-                            if !p.lyrics.open {
+                            p.access = Access::Active;
+                            p.page = Page::Library;
+                            p.update_playback(
+                                song("1_1", "Noize MC", "Вселенная бесконечна?"),
+                                w,
+                                cx,
+                            );
+                            p.act(Action::ToggleLyrics, w, cx);
+                            step = 1;
+                            return false;
+                        }
+                        if !p.lyrics.open {
+                            return true;
+                        }
+                        match &p.lyrics.state {
+                            State::Loading => return false,
+                            State::Ready(parts) => {
+                                if p.lyrics.scroll.bounds().size.height < px(160.)
+                                    || p.lyrics.scroll.bounds().size.width < px(250.)
+                                {
+                                    println!(
+                                        "Empty lyrics area {:?} in window {:?}",
+                                        p.lyrics.scroll.bounds(),
+                                        w.viewport_size()
+                                    );
+                                    return true;
+                                }
+                                println!(
+                                    "Window {:?}, lyrics viewport {:?}, scroll {:?}",
+                                    w.viewport_size(),
+                                    p.lyrics.scroll.bounds().size,
+                                    p.lyrics.scroll.max_offset()
+                                );
+                                assert!(p.lyrics.scroll_key("pagedown", w, cx));
+                                assert!(p.lyrics.scroll.destination() < px(0.));
+                                assert!(p.lyrics.scroll_key("home", w, cx));
+                                assert_eq!(p.lyrics.scroll.destination(), px(0.));
+                                let size = parts.iter().map(|v| v.text.len()).sum::<usize>();
+                                println!(
+                                    "Genius result {step}, {} blocks, {size} bytes",
+                                    parts.len()
+                                );
+                                if size < 70
+                                    || parts.iter().any(|v| {
+                                        v.text.contains("Contributors")
+                                            || v.text.contains("Read More")
+                                    })
+                                {
+                                    return true;
+                                }
+                            }
+                            State::Failed => {
+                                println!("Genius unavailable in step {step}");
                                 return true;
                             }
-                            match &p.lyrics.state {
-                                State::Loading => return false,
-                                State::Ready(parts) => {
-                                    if p.lyrics.scroll.bounds().size.height < px(160.)
-                                        || p.lyrics.scroll.bounds().size.width < px(250.)
-                                    {
-                                        println!(
-                                            "Empty lyrics area {:?} in window {:?}",
-                                            p.lyrics.scroll.bounds(),
-                                            w.viewport_size()
-                                        );
-                                        return true;
-                                    }
-                                    println!(
-                                        "Window {:?}, lyrics viewport {:?}, scroll {:?}",
-                                        w.viewport_size(),
-                                        p.lyrics.scroll.bounds().size,
-                                        p.lyrics.scroll.max_offset()
-                                    );
-                                    assert!(p.lyrics.scroll_key("pagedown"));
-                                    assert!(p.lyrics.scroll.offset().y < px(0.));
-                                    assert!(p.lyrics.scroll_key("home"));
-                                    assert_eq!(p.lyrics.scroll.offset().y, px(0.));
-                                    let size = parts.iter().map(|v| v.text.len()).sum::<usize>();
-                                    println!(
-                                        "Genius result {step}, {} blocks, {size} bytes",
-                                        parts.len()
-                                    );
-                                    if size < 70
-                                        || parts.iter().any(|v| {
-                                            v.text.contains("Contributors")
-                                                || v.text.contains("Read More")
-                                        })
-                                    {
-                                        return true;
-                                    }
-                                }
-                                State::Failed => {
-                                    println!("Genius unavailable in step {step}");
-                                    return true;
-                                }
-                                State::Missing => {
-                                    println!("No match in step {step}");
-                                    return true;
-                                }
+                            State::Missing => {
+                                println!("No match in step {step}");
+                                return true;
                             }
-                            if step == 1 {
-                                p.act(Action::ToggleLyrics, w, cx);
-                                assert!(p.page == Page::Library && !p.lyrics.open);
-                                p.act(Action::Show(Page::NowPlaying), w, cx);
-                                p.act(Action::ToggleLyrics, w, cx);
-                                assert!(matches!(p.lyrics.state, State::Ready(_)));
-                                p.update_playback(song("1_2", "MAYOT", "High"), w, cx);
-                                assert!(matches!(p.lyrics.state, State::Loading));
-                                step = 2;
-                                return false;
-                            }
+                        }
+                        if step == 1 {
                             p.act(Action::ToggleLyrics, w, cx);
-                            ok.set(!p.lyrics.open && p.page == Page::NowPlaying);
-                            true
-                        })
-                        .unwrap_or(true);
-                    if done {
-                        break;
-                    }
+                            assert!(p.page == Page::Library && !p.lyrics.open);
+                            p.act(Action::Show(Page::NowPlaying), w, cx);
+                            p.act(Action::ToggleLyrics, w, cx);
+                            assert!(matches!(p.lyrics.state, State::Ready(_)));
+                            p.update_playback(song("1_2", "MAYOT", "High"), w, cx);
+                            assert!(matches!(p.lyrics.state, State::Loading));
+                            step = 2;
+                            return false;
+                        }
+                        p.act(Action::ToggleLyrics, w, cx);
+                        ok.set(!p.lyrics.open && p.page == Page::NowPlaying);
+                        true
+                    })
+                    .unwrap_or(true);
+                if done {
+                    break;
                 }
-                let _ = handle.update(cx, |_, w, _| w.remove_window());
-            })
-            .detach();
-        });
+            }
+            let _ = handle.update(cx, |_, w, _| w.remove_window());
+        })
+        .detach();
+    });
     for _ in 0..40 {
         if std::fs::remove_dir_all(&dir).is_ok() {
             break;

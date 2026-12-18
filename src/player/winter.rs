@@ -96,19 +96,22 @@ pub(super) fn lights() -> impl IntoElement {
             wire.move_to(at(0., EDGE));
             wire.curve_to(at(width, EDGE), at(width * 0.5, EDGE + 2. * SAG));
             if let Ok(path) = wire.build() {
-                window.paint_path(path, rgb(0x677994));
+                window.paint_path(path, rgb(0x334450));
             }
             let colors = [
-                0xffc356, 0xff627e, 0x44ddc5, 0xffb948, 0xab96ff, 0xff7481, 0x55ccf4,
+                tokens::BRAND_BLUE,
+                tokens::BRAND_BLUE_SOFT,
+                tokens::BRAND_BLUE_LIGHT,
+                tokens::FG_PRIMARY,
             ];
             for (i, (x, y)) in bulb_layout(width).enumerate() {
                 let color = colors[i % colors.len()];
-                let bulb = Bounds::new(at(x - 3.5, y + 3.5), size(px(7.), px(10.)));
+                let bulb = Bounds::new(at(x - 3., y + 3.5), size(px(6.), px(8.)));
                 window.paint_drop_shadows(
                     bulb,
                     px(3.5).into(),
                     &[
-                        gpui::BoxShadow::new(px(0.), px(0.), rgba((color << 8) | 0x85).into())
+                        gpui::BoxShadow::new(px(0.), px(0.), rgba((color << 8) | 0x68).into())
                             .blur_radius(px(13.))
                             .spread_radius(px(2.)),
                     ],
@@ -116,7 +119,7 @@ pub(super) fn lights() -> impl IntoElement {
                 window.paint_quad(
                     fill(
                         Bounds::new(at(x - 2., y - 0.8), size(px(4.), px(6.))),
-                        rgb(0x59677d),
+                        rgb(0x47586d),
                     )
                     .corner_radii(px(1.)),
                 );
@@ -138,14 +141,14 @@ pub(super) fn lights() -> impl IntoElement {
     .h(px(32.))
 }
 
-pub(super) fn landscape(snow: &Entity<Snow>) -> Div {
+pub(super) fn landscape(snow: &Entity<Snow>, compact: bool) -> Div {
     static VILLAGE: OnceLock<Arc<Image>> = OnceLock::new();
     div()
         .absolute()
         .top(px(5.))
         .bottom(px(0.))
-        .left(px(-15.))
-        .right(px(-15.))
+        .left(px(-12.))
+        .right(px(-12.))
         .overflow_hidden()
         .child(
             img(art(
@@ -155,8 +158,9 @@ pub(super) fn landscape(snow: &Entity<Snow>) -> Div {
             .absolute()
             .bottom(px(0.))
             .left(px(0.))
-            .w(px(SIDEBAR - 1.))
-            .h(px(118.)),
+            .w_full()
+            .h(px(if compact { 60. } else { 118. }))
+            .object_fit(ObjectFit::Contain),
         )
         .child(snow.clone())
 }
@@ -177,7 +181,7 @@ impl Snow {
 
 impl Render for Snow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.next_frame.is_none() && window.is_window_active() {
+        if self.next_frame.is_none() && window.is_window_active() && !cx.reduce_motion() {
             let timer = cx.background_executor().clone();
             self.next_frame = Some(cx.spawn(async move |entity, cx| {
                 timer.timer(Duration::from_millis(50)).await;
@@ -187,7 +191,11 @@ impl Render for Snow {
                 });
             }));
         }
-        let seconds = self.start.elapsed().as_secs_f32();
+        let seconds = if cx.reduce_motion() {
+            0.
+        } else {
+            self.start.elapsed().as_secs_f32()
+        };
         let light = palette(cx).background == 0xffffff;
         canvas(
             |_, _, _| (),
@@ -269,6 +277,6 @@ mod tests {
                 assert!(!in_season(false, month, day));
             }
         }
-        assert_eq!(active(false), false);
+        assert!(!active(false));
     }
 }

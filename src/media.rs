@@ -236,7 +236,8 @@ impl Deck {
         // Signed VK stream URLs can expire while the player is paused. Let a
         // manual retry resolve the ID again without losing the queue or time.
         self.rows[self.order[self.cursor]].source = None;
-        self.error = Some("Не удалось открыть поток VK. Нажми ▶, чтобы запросить его заново.");
+        self.error =
+            Some("Не удалось открыть поток VK. Нажми «Воспроизвести», чтобы запросить его заново.");
     }
 
     pub fn refresh_ids(&mut self) -> Option<Vec<String>> {
@@ -289,8 +290,9 @@ impl Deck {
             self.refresh_needed = false;
             if self.waiting {
                 self.waiting = false;
-                self.error =
-                    Some("Трек пока недоступен. Нажми ▶ для повтора или выбери другой трек.");
+                self.error = Some(
+                    "Трек пока недоступен. Нажми «Воспроизвести» для повтора или выбери другой трек.",
+                );
             }
         }
     }

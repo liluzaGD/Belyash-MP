@@ -3,8 +3,8 @@ use std::{cell::Cell, rc::Rc, sync::Arc, time::Duration};
 use anyhow::Result;
 use gpui::{
     App, Bounds, Context, Div, FocusHandle, FontWeight, Image, ObjectFit, Pixels, QuitMode, Render,
-    SharedString, Task, TitlebarOptions, Window, WindowBounds, WindowOptions, div, img,
-    linear_color_stop, linear_gradient, prelude::*, px, relative, rgb, rgba, size,
+    SharedString, Task, TitlebarOptions, Window, WindowBounds, WindowOptions, div, img, prelude::*,
+    px, relative, rgb, rgba, size,
 };
 
 use crate::{
@@ -12,61 +12,89 @@ use crate::{
     playback::{
         Control, LibraryAction, Playback, Queue, Repeat, SaveState, Track, cover_url, load_cover,
     },
-    theme::{Palette, Settings, palette},
+    theme::{Palette, Settings, palette, tokens, type_size},
 };
 
 mod access;
+mod icons;
 mod library;
 mod links;
 mod lyrics;
+mod motion;
 mod native;
 mod rows;
 mod search;
 mod settings;
 mod transport;
+mod ui;
 mod updates;
 mod winter;
 use access::{Access, AccessAction};
+use gpui::AnimationExt;
+use icons::Icon;
 use library::{Catalog, CatalogAction};
+use motion::{Animate, Animated, SmoothScroll};
 use search::Search;
 use settings::{Logout, Preference, SettingsView};
+#[cfg(test)]
+use ui::button_face;
+use ui::{button, input_frame, pill, vinyl};
 use updates::{UpdateAction, UpdateView};
 
-const SIDEBAR: f32 = 220.0;
-const HEADER: f32 = 68.0;
-const TRANSPORT: f32 = 108.0;
-const CONTROL_FONT: &str = "Segoe MDL2 Assets";
+fn sidebar_width(window: &Window) -> f32 {
+    if window.viewport_size().width < px(960.) {
+        184.
+    } else {
+        226.
+    }
+}
+const HEADER: f32 = 80.0;
+const TRANSPORT: f32 = 96.0;
+
+const FONT_FAMILY: &str = "Onest";
+
+fn application() -> gpui::Application {
+    let app = gpui_platform::application().with_quit_mode(QuitMode::LastWindowClosed);
+    // Register the variable font before GPUI measures any text, including login controls.
+    let onest: &'static [u8] = include_bytes!("../assets/onest/Onest.ttf");
+    if let Err(error) = app
+        .text_system()
+        .add_fonts(vec![std::borrow::Cow::Borrowed(onest)])
+    {
+        // GPUI falls back to the platform font if the family cannot be resolved.
+        eprintln!("Не удалось загрузить {FONT_FAMILY}: {error}");
+    }
+    app
+}
 
 pub fn run() -> Result<()> {
     let outcome = Rc::new(Cell::new(Ok(())));
-    gpui_platform::application()
-        .with_quit_mode(QuitMode::LastWindowClosed)
-        .run({
-            let outcome = outcome.clone();
-            move |cx: &mut App| {
-                let bounds = Bounds::centered(None, size(px(1160.), px(770.)), cx);
-                let opening = cx.open_window(
-                    WindowOptions {
-                        window_bounds: Some(WindowBounds::Windowed(bounds)),
-                        window_min_size: Some(size(px(820.), px(550.))),
-                        titlebar: Some(TitlebarOptions {
-                            title: Some(TITLE.into()),
-                            ..Default::default()
-                        }),
+    application().run({
+        let outcome = outcome.clone();
+        move |cx: &mut App| {
+            let bounds = Bounds::centered(None, size(px(1160.), px(770.)), cx);
+            let opening = cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    window_min_size: Some(size(px(820.), px(550.))),
+                    titlebar: Some(TitlebarOptions {
+                        title: Some(TITLE.into()),
                         ..Default::default()
-                    },
-                    |window, cx| cx.new(|cx| Player::new(window, cx)),
-                );
-                cx.spawn(async move |cx| match opening.await {
-                    Ok(_) => cx.update(|cx| cx.activate(true)),
-                    Err(error) => {
-                        outcome.set(Err(error));
-                        cx.update(|cx| cx.quit());
-                    }
-                })
-                .detach();
-            }
-        });
+                    }),
+                    ..Default::default()
+                },
+                |window, cx| cx.new(|cx| Player::new(window, cx)),
+            );
+            cx.spawn(async move |cx| match opening.await {
+                Ok(_) => cx.update(|cx| cx.activate(true)),
+                Err(error) => {
+                    outcome.set(Err(error));
+                    cx.update(|cx| cx.quit());
+                }
+            })
+            .detach();
+        }
+    });
     outcome.replace(Ok(()))
 }
 
@@ -89,6 +117,7 @@ enum Action {
     Access(AccessAction),
     Update(UpdateAction),
     Show(Page),
+    Browse(library::Section),
     ToggleQueue,
     ToggleLyrics,
     RetryLyrics,
@@ -135,7 +164,11 @@ struct Player {
     cover: Option<Arc<Image>>,
     cover_task: Option<Task<()>>,
     queue: Option<Queue>,
-    queue_scroll: gpui::UniformListScrollHandle,
+    queue_origin: Option<(Page, Option<FocusHandle>)>,
+    queue_scroll: motion::ListScroll,
+    nav_scroll: motion::Scroll,
+    settings_scroll: motion::Scroll,
+    login_scroll: motion::Scroll,
     remove_confirmation: Option<(String, LibrarySlot)>,
     search: Search,
     catalog: Catalog,
@@ -149,6 +182,7 @@ impl Player {
     }
 
     fn with_store(window: &mut Window, cx: &mut Context<Self>, store: crate::auth::Store) -> Self {
+        motion::sync_preferences(cx);
         let preferences = Settings::load();
         cx.set_global(preferences.palette());
         brand::install_icons(window, false);
@@ -170,6 +204,7 @@ impl Player {
         .detach();
         cx.observe_window_activation(window, |player, window, cx| {
             if window.is_window_active() {
+                motion::sync_preferences(cx);
                 player.refresh_winter(window, cx);
                 if player.snow.is_some() {
                     cx.notify();
@@ -209,7 +244,11 @@ impl Player {
             cover: None,
             cover_task: None,
             queue: None,
+            queue_origin: None,
             queue_scroll: Default::default(),
+            nav_scroll: Default::default(),
+            settings_scroll: Default::default(),
+            login_scroll: Default::default(),
             remove_confirmation: None,
             search: Search::new(cx),
             catalog: Catalog::new(cx),
@@ -295,11 +334,44 @@ impl Player {
                 .iter()
                 .position(|row| Some(&row.id) == queue.current.as_ref())
             {
-                self.queue_scroll
-                    .scroll_to_item_strict(index, gpui::ScrollStrategy::Center);
+                self.queue_scroll.center(index, None);
             }
             self.queue = Some(queue);
         }
+    }
+
+    fn toggle_queue(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let lyrics = self.lyrics.open;
+        if lyrics {
+            self.toggle_lyrics(window, cx);
+        }
+        self.remove_confirmation = None;
+        self.edits.cancel();
+        self.queue_failed = false;
+        if self.page == Page::NowPlaying && self.queue.is_some() {
+            if !lyrics {
+                self.queue = None;
+                if let Some((page, focus)) = self.queue_origin.take() {
+                    self.page = page;
+                    if page == Page::Library {
+                        self.open_catalog(cx);
+                    } else if page == Page::Search {
+                        self.request_search(cx);
+                    }
+                    window.focus(focus.as_ref().unwrap_or(&self.focus), cx);
+                }
+            }
+            return;
+        }
+        // Keep the search stack and list scroll handles alive behind the queue.
+        if self.queue.is_some() {
+            self.search.leave_queue_links();
+        } else {
+            self.queue_origin = Some((self.page, window.focused(cx)));
+        }
+        self.page = Page::NowPlaying;
+        window.focus(&self.focus, cx);
+        self.refresh_queue();
     }
 
     fn confirming_removal(&self, track: &Track, slot: LibrarySlot) -> bool {
@@ -341,27 +413,12 @@ impl Player {
             Action::Access(action) => self.access_action(action, window, cx),
             Action::Update(action) => self.update_action(action, window, cx),
             _ if self.access != Access::Active => return,
-            Action::Show(page) => {
-                self.lyrics.close();
-                if self.settings.logout == Logout::Confirm {
-                    self.settings.logout = Logout::Idle;
+            Action::Show(page) => self.navigate(page, window, cx),
+            Action::Browse(section) => {
+                if self.catalog.section != section {
+                    self.catalog_action(CatalogAction::Show(section), window, cx);
                 }
-                self.edits.cancel();
-                self.search.leave_links();
-                self.page = page;
-                self.remove_confirmation = None;
-                self.queue = None;
-                if page == Page::Library {
-                    self.open_catalog(cx);
-                }
-                if page == Page::Search {
-                    self.request_search(cx);
-                }
-                if page == Page::Search && !self.search.in_collection() {
-                    window.focus(&self.search.input.read(cx).focus.clone(), cx);
-                } else {
-                    window.focus(&self.focus, cx);
-                }
+                self.navigate(Page::Library, window, cx);
             }
             Action::Find => self.submit_search(cx),
             Action::SearchKind(kind) => self.change_search_kind(kind, window, cx),
@@ -387,16 +444,7 @@ impl Player {
             }
             Action::ToggleLyrics => self.toggle_lyrics(window, cx),
             Action::RetryLyrics => self.load_lyrics(window, cx),
-            Action::ToggleQueue => {
-                self.lyrics.close();
-                self.remove_confirmation = None;
-                self.queue_failed = false;
-                if self.queue.is_some() {
-                    self.queue = None;
-                } else {
-                    self.refresh_queue();
-                }
-            }
+            Action::ToggleQueue => self.toggle_queue(window, cx),
             Action::AskRemove(slot) => {
                 self.remove_confirmation = self
                     .playback
@@ -423,6 +471,29 @@ impl Player {
         cx.notify();
     }
 
+    fn navigate(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
+        self.lyrics.close();
+        if self.settings.logout == Logout::Confirm {
+            self.settings.logout = Logout::Idle;
+        }
+        self.edits.cancel();
+        self.search.leave_links();
+        self.page = page;
+        self.remove_confirmation = None;
+        self.queue = None;
+        self.queue_origin = None;
+        if page == Page::Library {
+            self.open_catalog(cx);
+        }
+        if page == Page::Search {
+            self.search.return_to_results();
+            self.request_search(cx);
+            window.focus(&self.search.input.read(cx).focus.clone(), cx);
+        } else {
+            window.focus(&self.focus, cx);
+        }
+    }
+
     fn send_control(&mut self, control: Control) {
         if let Some(native) = &mut self.native {
             native.deck.control(control);
@@ -440,179 +511,256 @@ impl Player {
         }
     }
 
-    fn sidebar(&self, cx: &Context<Self>) -> Div {
-        let colors = crate::theme::palette(cx);
-        div()
-            .flex()
-            .flex_col()
-            .flex_none()
-            .w(px(SIDEBAR))
-            .h_full()
-            .bg(rgb(colors.panel))
-            .border_r_1()
-            .border_color(rgb(colors.stroke))
-            .px(px(15.))
-            .py(px(17.))
-            .when(self.snow.is_some(), |v| v.pt(px(34.)))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(11.))
-                    .px(px(8.))
-                    .mb(px(if self.snow.is_some() { 15. } else { 32. }))
-                    .child(self.app_logo(42.))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .child(
-                                div()
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_size(px(19.))
-                                    .line_height(px(23.))
-                                    .whitespace_nowrap()
-                                    .child(SHORT_NAME),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(12.))
-                                    .line_height(px(17.))
-                                    .text_color(rgb(colors.muted))
-                                    .whitespace_nowrap()
-                                    .child("VK API"),
-                            ),
-                    ),
-            )
-            .child(
-                button(
+    fn sidebar(&self, window: &Window, cx: &Context<Self>) -> Div {
+        use library::Section::{Explore, General, Mine};
+        let c = palette(cx);
+        let width = sidebar_width(window);
+        let compact = window.viewport_size().height < px(680.);
+        let library = self.page == Page::Library
+            || (self.page == Page::Search && self.search.comes_from_library());
+        let section = self.catalog.section;
+        let discovery = matches!(section, General | Explore);
+        let nav = |id: &'static str, label: &'static str, symbol: Icon, action: Action, active| {
+            div()
+                .id(id)
+                .animated()
+                .w_full()
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_between()
+                .h(px(if compact { 39. } else { 46. }))
+                .px(px(if width < 200. { 9. } else { 15. }))
+                .rounded(px(tokens::R_LG))
+                .whitespace_nowrap()
+                .text_size(type_size::BODY)
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(if active { c.text } else { c.muted }))
+                .when(active, |v| v.bg(rgb(c.panel)))
+                .cursor_pointer()
+                .smooth_hover(|s| {
+                    s.bg(rgb(if active { c.hover } else { c.panel }))
+                        .text_color(rgb(c.text))
+                })
+                .child(label)
+                .child(symbol.render(
+                    if width < 200. { 20. } else { 23. },
+                    if active { c.text } else { c.muted },
+                ))
+                .on_click(cx.listener(move |p, _, w, cx| p.act(action, w, cx)))
+        };
+        div().flex_none().w(px(width)).h_full().child(
+            div()
+                .id("navigation")
+                .flex()
+                .flex_col()
+                .size_full()
+                .smooth_scroll(&self.nav_scroll)
+                .px(px(12.))
+                .pb(px(4.))
+                .gap(px(if compact { 3. } else { 6. }))
+                .child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(10.))
+                        .h(px(if compact { 58. } else { 82. }))
+                        .child(self.app_logo(if width < 200. { 32. } else { 40. }))
+                        .child(
+                            div()
+                                .text_size(if width < 200. {
+                                    type_size::LEAD
+                                } else {
+                                    type_size::SECTION
+                                })
+                                .font_weight(FontWeight::BOLD)
+                                .whitespace_nowrap()
+                                .child(SHORT_NAME),
+                        ),
+                )
+                .child(nav(
+                    "library",
+                    "Медиатека",
+                    Icon::Library,
+                    if discovery {
+                        Action::Browse(Mine)
+                    } else {
+                        Action::Show(Page::Library)
+                    },
+                    library && !discovery,
+                ))
+                .child(
+                    nav(
+                        "search",
+                        "Поиск",
+                        Icon::Search,
+                        Action::Show(Page::Search),
+                        self.page == Page::Search && !library,
+                    )
+                    .tooltip(|_, cx| {
+                        cx.new(|_| transport::ControlHint("Поиск  ·  Ctrl+K"))
+                            .into()
+                    }),
+                )
+                .child(nav(
                     "now",
-                    "◉   Сейчас играет",
+                    "Сейчас играет",
+                    Icon::Waveform,
                     Action::Show(Page::NowPlaying),
                     self.page == Page::NowPlaying,
-                    cx,
+                ))
+                .child(
+                    div()
+                        .flex_none()
+                        .mx(px(16.))
+                        .my(px(if compact { 4. } else { 10. }))
+                        .h(px(1.))
+                        .bg(rgb(c.elevated)),
                 )
-                .w_full(),
-            )
-            .child(
-                button(
-                    "search",
-                    "   Поиск",
-                    Action::Show(Page::Search),
-                    self.page == Page::Search && !self.search.comes_from_library(),
-                    cx,
+                .child(nav(
+                    "general",
+                    "Для вас",
+                    Icon::ForYou,
+                    Action::Browse(General),
+                    library && section == General,
+                ))
+                .child(nav(
+                    "explore",
+                    "Обзор",
+                    Icon::Discover,
+                    Action::Browse(Explore),
+                    library && section == Explore,
+                ))
+                .child(
+                    div()
+                        .relative()
+                        .flex_1()
+                        .min_h(px(0.))
+                        .when_some(self.snow.as_ref(), |v, snow| {
+                            v.child(winter::landscape(snow, compact))
+                        }),
                 )
-                .w_full()
-                .mt(px(5.)),
-            )
-            .child(
-                button(
-                    "library",
-                    "▤   Медиатека",
-                    Action::Show(Page::Library),
-                    self.page == Page::Library
-                        || (self.page == Page::Search && self.search.comes_from_library()),
-                    cx,
-                )
-                .w_full()
-                .mt(px(5.)),
-            )
-            .child(
-                div()
-                    .relative()
-                    .flex_1()
-                    .min_h(px(0.))
-                    .when_some(self.snow.as_ref(), |v, snow| {
-                        v.child(winter::landscape(snow))
-                    }),
-            )
-            .children(self.update_prompt(cx))
-            .child(
-                button(
+                .children(self.update_prompt(cx))
+                .child(nav(
                     "settings",
-                    "   Настройки",
+                    "Настройки",
+                    Icon::Settings,
                     Action::Show(Page::Settings),
                     self.page == Page::Settings,
-                    cx,
-                )
-                .w_full(),
-            )
+                )),
+        )
     }
 
     fn header(&self, cx: &Context<Self>) -> Div {
+        use library::Section::*;
+        let c = palette(cx);
+        let section = self.catalog.section;
         let title = match self.page {
             _ if self.lyrics.open => "Текст песни",
+            Page::NowPlaying if self.queue.is_some() => "Очередь",
             Page::NowPlaying => "Сейчас играет",
             Page::Search if self.search.on_artist() => "Исполнитель",
-            Page::Search if self.search.comes_from_library() => "Медиатека",
+            Page::Search if self.search.header().is_some_and(|item| item.is_album) => "Альбом",
+            Page::Search if self.search.in_collection() => "Плейлист",
             Page::Search => "Поиск",
+            Page::Library if section == General => "Для вас",
+            Page::Library if section == Explore => "Обзор",
             Page::Library => "Медиатека",
             Page::Settings => "Настройки",
         };
-        div()
+        let mut row = div()
             .flex()
             .items_center()
             .flex_none()
             .h(px(HEADER))
             .px(px(26.))
-            .gap(px(6.))
-            .when(self.snow.is_some(), |v| v.pt(px(16.)))
+            .gap(px(10.))
             .child(
                 div()
-                    .text_size(px(17.))
-                    .font_weight(FontWeight::SEMIBOLD)
+                    .flex_1()
+                    .min_w(px(0.))
+                    .text_ellipsis()
+                    .text_size(type_size::PAGE)
+                    .font_weight(FontWeight::BOLD)
                     .child(title),
-            )
-            .child(div().flex_1())
-            .when(self.lyrics.open, |row| {
-                row.child(button(
-                    "lyrics-close",
-                    "Закрыть текст",
-                    Action::ToggleLyrics,
-                    true,
+            );
+        if self.lyrics.open {
+            return row.child(button(
+                "lyrics-close",
+                "Закрыть текст",
+                Action::ToggleLyrics,
+                false,
+                cx,
+            ));
+        }
+        if self.page == Page::Search {
+            return row.children(self.search_pages(cx));
+        }
+        if self.page == Page::Library && !section.picking() {
+            if matches!(section, Mine | Lists) {
+                row = row.child(button(
+                    "new-list",
+                    "Плейлист",
+                    Action::Catalog(CatalogAction::Show(Create)),
+                    false,
                     cx,
-                ))
-            })
-            .when(
-                !self.lyrics.open && self.page == Page::NowPlaying && self.playback.track.is_some(),
-                |row| {
-                    row.child(button(
-                        "lyrics",
-                        "Текст песни",
-                        Action::ToggleLyrics,
-                        false,
-                        cx,
-                    ))
-                },
-            )
-            .when(
-                !self.lyrics.open
-                    && self.page == Page::NowPlaying
-                    && (self.queue.is_some() || self.playback.track.is_some()),
-                |row| {
-                    let open = self.queue.is_some();
-                    row.child(button(
-                        "queue",
-                        if open {
-                            "Закрыть очередь"
-                        } else {
-                            "▤  Очередь"
-                        },
-                        Action::ToggleQueue,
-                        open,
-                        cx,
-                    ))
-                },
-            )
-            .when(!self.lyrics.open && self.page == Page::Library, |row| {
-                row.child(button(
-                    "library-refresh",
-                    "Обновить",
-                    Action::Catalog(CatalogAction::Refresh),
+                ));
+            }
+            row = row.child(
+                div()
+                    .id("library-refresh")
+                    .animated()
+                    .size(px(40.))
+                    .rounded(px(tokens::R_XS))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .bg(rgb(c.elevated))
+                    .text_color(rgb(c.secondary))
+                    .smooth_hover(|s| s.bg(rgb(c.stroke)).text_color(rgb(c.text)))
+                    .tooltip(|_, cx| cx.new(|_| transport::ControlHint("Обновить")).into())
+                    .on_click(cx.listener(|p, _, w, cx| {
+                        p.act(Action::Catalog(CatalogAction::Refresh), w, cx)
+                    }))
+                    .child(Icon::Refresh.render(21., c.secondary)),
+            );
+        }
+        if self.page == Page::NowPlaying && (self.queue.is_some() || self.playback.track.is_some())
+        {
+            row = row
+                .child(button(
+                    "lyrics",
+                    "Текст песни",
+                    Action::ToggleLyrics,
                     false,
                     cx,
                 ))
-            })
+                .child(button(
+                    "queue",
+                    if self.queue.is_some() {
+                        "Закрыть очередь"
+                    } else {
+                        "Очередь"
+                    },
+                    Action::ToggleQueue,
+                    false,
+                    cx,
+                ));
+        }
+        row
+    }
+
+    fn content_key(&self) -> (&'static str, u32) {
+        match self.page {
+            _ if self.lyrics.open => ("lyrics", 0),
+            Page::Library => ("catalog", self.catalog.section as u32),
+            Page::Search => ("search-results", self.search.serial),
+            Page::NowPlaying => ("now", u32::from(self.queue.is_some())),
+            Page::Settings => ("settings", 0),
+        }
     }
 
     fn main_content(&self, window: &Window, cx: &Context<Self>) -> Div {
@@ -642,9 +790,9 @@ impl Player {
         }
 
         let viewport = window.viewport_size();
-        let art_size = ((f32::from(viewport.width) - SIDEBAR) * 0.36)
-            .min(f32::from(viewport.height) - HEADER - TRANSPORT - 56.)
-            .clamp(170., 320.);
+        let art_size = ((f32::from(viewport.width) - sidebar_width(window)) * 0.36)
+            .min(f32::from(viewport.height) - HEADER - TRANSPORT - 106.)
+            .clamp(150., 356.);
         let track = self.playback.track.as_ref();
         let id = track.and_then(|t| t.id.as_deref());
         base.child(
@@ -666,19 +814,26 @@ impl Player {
                         .gap(px(12.))
                         .child(links::title(
                             div()
-                                .text_size(px(42.))
-                                .line_height(px(47.))
+                                .text_size(if art_size < 240. {
+                                    type_size::PAGE
+                                } else {
+                                    type_size::DISPLAY
+                                })
+                                .line_height(px(if art_size < 240. { 34. } else { 46. }))
                                 .font_weight(FontWeight::BOLD)
+                                .text_ellipsis()
                                 .line_clamp(3),
-                            track.map_or("Выбери трек", |t| &t.title),
+                            track.map_or("Что послушаем?", |t| &t.title),
                             id,
                             cx,
                         ))
                         .child(
                             links::artists(
-                                div().text_color(rgb(colors.muted)).text_size(px(16.)),
+                                div()
+                                    .text_color(rgb(colors.muted))
+                                    .text_size(type_size::LEAD),
                                 track.map_or(
-                                    "Треки, поиск и плейлисты в медиатеке VK.",
+                                    "Выбери трек в медиатеке или найди его в поиске.",
                                     |t| &t.artist,
                                 ),
                                 track.map_or(&[][..], |t| t.credits.as_slice()),
@@ -692,7 +847,7 @@ impl Player {
                             column.child(
                                 button(
                                     "open-library",
-                                    "Открыть медиатеку  →",
+                                    "Открыть медиатеку",
                                     Action::Show(Page::Library),
                                     true,
                                     cx,
@@ -709,7 +864,7 @@ impl Player {
         let column = div().flex().flex_col().items_start().gap(px(6.)).mt(px(6.));
         let hint = |label: &'static str| {
             div()
-                .text_size(px(13.))
+                .text_size(type_size::META)
                 .text_color(rgb(colors.muted))
                 .child(label)
         };
@@ -717,7 +872,7 @@ impl Player {
             SaveState::Ready | SaveState::Failed => column
                 .child(button(
                     "save-track",
-                    "+  В мою музыку",
+                    "В мою музыку",
                     Action::Library(LibraryAction::Add),
                     true,
                     cx,
@@ -754,13 +909,19 @@ impl Player {
                         );
                 }
                 column
-                    .child(button(
-                        "remove-track",
-                        "−  Удалить из моей музыки",
-                        Action::AskRemove(LibrarySlot::NowPlaying),
-                        false,
-                        cx,
-                    ))
+                    .child(
+                        button(
+                            "remove-track",
+                            "В моей музыке",
+                            Action::AskRemove(LibrarySlot::NowPlaying),
+                            false,
+                            cx,
+                        )
+                        .tooltip(|_, cx| {
+                            cx.new(|_| transport::ControlHint("Убрать из моей музыки"))
+                                .into()
+                        }),
+                    )
                     .when(track.save == SaveState::RemoveFailed, |column| {
                         column.child(hint("VK не подтвердил удаление. Попробуй ещё раз."))
                     })
@@ -778,9 +939,14 @@ impl Player {
                     true,
                     cx,
                 )),
-            SaveState::SavedReadonly => {
-                column.child(hint("✓  В моей музыке · удаление недоступно"))
-            }
+            SaveState::SavedReadonly => column.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(Icon::Check.render(16., colors.success))
+                    .child(hint("В моей музыке · удаление недоступно")),
+            ),
             SaveState::Unavailable => column.child(hint("Добавление трека недоступно")),
         }
     }
@@ -794,7 +960,9 @@ impl Player {
             .min_h(px(0.))
             .px(px(27.))
             .pb(px(17.));
-        let heading = div().text_size(px(30.)).font_weight(FontWeight::BOLD);
+        let heading = div()
+            .text_size(type_size::SECTION)
+            .font_weight(FontWeight::BOLD);
         let title: SharedString = if queue.title.is_empty() {
             "Текущий плейлист".into()
         } else {
@@ -825,6 +993,7 @@ impl Player {
                 div()
                     .mt(px(5.))
                     .mb(px(15.))
+                    .text_size(type_size::META)
                     .text_color(rgb(colors.muted))
                     .child(detail),
             )
@@ -846,8 +1015,15 @@ impl Player {
                                         let expected = queue.current.clone();
                                         div()
                                             .id(("queue-item", index))
+                                            .animated()
                                             .cursor_pointer()
-                                            .hover(|style| style.bg(rgb(colors.tint)))
+                                            .smooth_hover(|style| {
+                                                style.bg(rgb(if current {
+                                                    colors.tint_hover
+                                                } else {
+                                                    colors.hover
+                                                }))
+                                            })
                                             .on_click(cx.listener(move |player, _, _, cx| {
                                                 let Some(active) = expected.as_deref() else {
                                                     return;
@@ -870,46 +1046,45 @@ impl Player {
                                                 }
                                                 cx.notify();
                                             }))
-                                            .h(px(52.))
+                                            .h(px(56.))
                                             .w_full()
                                             .flex()
                                             .items_center()
                                             .gap(px(12.))
                                             .px(px(10.))
-                                            .rounded(px(8.))
-                                            .when(current, |row| row.bg(rgb(colors.stroke)))
+                                            .rounded(px(tokens::R_XS))
+                                            .when(current, |row| row.bg(rgb(colors.tint)))
                                             .child(
                                                 div()
                                                     .w(px(32.))
-                                                    .text_right()
-                                                    .text_color(rgb(if current {
-                                                        colors.mark
-                                                    } else {
-                                                        colors.muted
-                                                    }))
-                                                    .child(if current {
-                                                        "♪".into()
-                                                    } else {
-                                                        (index + 1).to_string()
+                                                    .text_size(type_size::META)
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_end()
+                                                    .text_color(rgb(colors.muted))
+                                                    .when(current, |v| {
+                                                        v.child(
+                                                            Icon::Waveform.render(20., colors.mark),
+                                                        )
+                                                    })
+                                                    .when(!current, |v| {
+                                                        v.child((index + 1).to_string())
                                                     }),
                                             )
                                             .child(
-                                                div()
-                                                    .min_w(px(0.))
+                                                ui::track_labels()
                                                     .flex_1()
-                                                    .flex()
-                                                    .flex_col()
                                                     .child(links::title(
                                                         div()
                                                             .text_ellipsis()
-                                                            .font_weight(FontWeight::MEDIUM),
+                                                            .font_weight(FontWeight::SEMIBOLD),
                                                         &track.title,
                                                         Some(&track.id),
                                                         cx,
                                                     ))
                                                     .child(links::artists(
                                                         div()
-                                                            .text_size(px(12.))
+                                                            .text_size(type_size::META)
                                                             .text_color(rgb(colors.muted)),
                                                         &track.artist,
                                                         &track.credits,
@@ -918,8 +1093,7 @@ impl Player {
                                                     )),
                                             )
                                             .child(
-                                                div()
-                                                    .text_size(px(12.))
+                                                ui::numeric_label()
                                                     .text_color(rgb(colors.muted))
                                                     .child(if track.duration > 0. {
                                                         clock(track.duration)
@@ -932,7 +1106,7 @@ impl Player {
                                 .collect()
                         }),
                     )
-                    .track_scroll(&self.queue_scroll)
+                    .smooth_scroll(&self.queue_scroll)
                     .flex_1()
                     .min_h(px(0.))
                     .w_full(),
@@ -972,11 +1146,41 @@ impl Render for Player {
             )
             .bg(rgb(colors.background))
             .text_color(rgb(colors.text))
-            .font_family("Segoe UI")
-            .text_size(px(14.))
+            .font_family(FONT_FAMILY)
+            .text_size(type_size::BODY)
             .on_key_down(
                 cx.listener(|player, event: &gpui::KeyDownEvent, window, cx| {
-                    if player.lyrics.open && player.lyrics.scroll_key(event.keystroke.key.as_str())
+                    if event.keystroke.modifiers.control
+                        && matches!(event.keystroke.key.as_str(), "k" | "л")
+                        && !event.is_held
+                    {
+                        player.act(Action::Show(Page::Search), window, cx);
+                        cx.stop_propagation();
+                        return;
+                    }
+                    if !event.is_held
+                        && player.page == Page::Library
+                        && !player.lyrics.open
+                        && event.keystroke.modifiers.control
+                        && matches!(event.keystroke.key.as_str(), "f" | "а")
+                        && player.catalog.focus_filter(window, cx)
+                    {
+                        cx.stop_propagation();
+                        return;
+                    }
+                    if !event.is_held
+                        && event.keystroke.key == "space"
+                        && player.focus.is_focused(window)
+                        && player.playback.can_toggle
+                    {
+                        player.act(Action::Playback(Control::Toggle), window, cx);
+                        cx.stop_propagation();
+                        return;
+                    }
+                    if player.lyrics.open
+                        && player
+                            .lyrics
+                            .scroll_key(event.keystroke.key.as_str(), window, cx)
                     {
                         cx.notify();
                         cx.stop_propagation();
@@ -984,6 +1188,11 @@ impl Render for Player {
                     }
                     if player.lyrics.open && event.keystroke.key == "escape" && !event.is_held {
                         player.act(Action::ToggleLyrics, window, cx);
+                        cx.stop_propagation();
+                        return;
+                    }
+                    if event.keystroke.key == "escape" && player.remove_confirmation.is_some() {
+                        player.act(Action::CancelRemove, window, cx);
                         cx.stop_propagation();
                         return;
                     }
@@ -1020,11 +1229,6 @@ impl Render for Player {
                         cx.stop_propagation();
                         return;
                     }
-                    if event.keystroke.key == "escape" && player.remove_confirmation.is_some() {
-                        player.act(Action::CancelRemove, window, cx);
-                        cx.stop_propagation();
-                        return;
-                    }
                     if player.page == Page::Library
                         && !event.is_held
                         && event.keystroke.key == "escape"
@@ -1055,7 +1259,6 @@ impl Render for Player {
                             cx.stop_propagation();
                             return;
                         }
-                        "space" if player.playback.can_toggle => Control::Toggle,
                         "left" | "right" if player.playback.can_seek => {
                             let step = if event.keystroke.key == "left" {
                                 -5.
@@ -1073,141 +1276,79 @@ impl Render for Player {
                 }),
             )
             .relative()
-            .child(self.sidebar(cx))
+            .flex_col()
+            .pt(px(if self.snow.is_some() { 34. } else { 14. }))
+            .pb(px(12.))
+            .pr(px(14.))
+            .gap(px(12.))
             .child(
                 div()
-                    .min_w(px(0.))
-                    .h_full()
-                    .flex_1()
                     .flex()
-                    .flex_col()
-                    .child(self.header(cx))
-                    .when_some(
-                        self.native.as_ref().and_then(|n| n.error.or(n.deck.error)),
-                        |body, message| {
-                            body.child(
-                                div()
-                                    .px(px(26.))
-                                    .pb(px(6.))
-                                    .text_color(rgb(colors.danger))
-                                    .child(message),
+                    .flex_1()
+                    .min_h(px(0.))
+                    .child(self.sidebar(window, cx))
+                    .child(
+                        div()
+                            .min_w(px(0.))
+                            .h_full()
+                            .bg(rgb(colors.panel))
+                            .rounded(px(tokens::R_XL))
+                            .overflow_hidden()
+                            .flex_1()
+                            .flex()
+                            .flex_col()
+                            .child(self.header(cx))
+                            .when_some(
+                                self.native.as_ref().and_then(|n| n.error.or(n.deck.error)),
+                                |body, message| {
+                                    body.child(
+                                        div()
+                                            .px(px(26.))
+                                            .pb(px(6.))
+                                            .text_color(rgb(colors.danger))
+                                            .child(message),
+                                    )
+                                },
                             )
-                        },
-                    )
-                    .child(self.main_content(window, cx))
-                    .child(self.transport(cx)),
+                            .child(self.main_content(window, cx).with_animation(
+                                self.content_key(),
+                                motion::entrance(),
+                                motion::reveal,
+                            )),
+                    ),
             )
+            .child(self.transport(cx).ml(px(14.)))
             .when(self.snow.is_some(), |v| v.child(winter::lights()))
     }
 }
 
 fn album_cover(cover: Option<Arc<Image>>, edge: f32, colors: Palette) -> Div {
-    let ring = |scale: f32, stroke| {
-        div()
-            .absolute()
-            .size(px(edge * scale))
-            .rounded_full()
-            .border_1()
-            .border_color(rgba(stroke))
-    };
-    let placeholder = div()
-        .absolute()
-        .size_full()
-        .flex()
+    let radius = px(if edge < 72. {
+        tokens::R_XS
+    } else {
+        tokens::R_LG
+    });
+    let slot = div().relative().flex_none().size(px(edge)).rounded(radius);
+    slot.flex()
         .items_center()
         .justify_center()
-        .bg(linear_gradient(
-            140.,
-            linear_color_stop(rgb(colors.gradient_start), 0.),
-            linear_color_stop(rgb(colors.gradient_end), 1.),
-        ))
-        .child(ring(0.85, 0xffffff26))
-        .child(ring(0.72, 0xffffff40))
-        .child(ring(0.60, 0xffffff32))
-        .child(ring(0.48, 0xffffff55))
-        .child(logo(edge * 0.34));
-    div()
-        .relative()
-        .flex_none()
-        .size(px(edge))
-        .overflow_hidden()
-        .rounded(px(24.))
-        .border_1()
-        .border_color(rgb(colors.stroke))
-        .child(placeholder)
-        .children(cover.map(|cover| {
-            img(cover)
-                .absolute()
-                .size_full()
-                .rounded(px(24.))
-                .object_fit(ObjectFit::Cover)
-        }))
-}
-
-fn button(
-    id: &'static str,
-    label: &'static str,
-    action: Action,
-    selected: bool,
-    cx: &Context<Player>,
-) -> gpui::Stateful<Div> {
-    button_face(id, label, action, selected, palette(cx))
-        .on_click(cx.listener(move |player, _, window, cx| player.act(action, window, cx)))
-}
-
-fn button_face(
-    id: &'static str,
-    label: &'static str,
-    action: Action,
-    selected: bool,
-    colors: Palette,
-) -> gpui::Stateful<Div> {
-    let face = div()
-        .id(id)
-        .flex()
-        .items_center()
-        .h(px(40.))
-        .px(px(11.))
-        .rounded(px(9.))
-        .whitespace_nowrap()
-        .cursor_pointer()
-        .when(
-            matches!(action, Action::Show(Page::Search | Page::Settings)),
-            |face| {
-                face.child(div().font_family(CONTROL_FONT).text_size(px(14.)).child(
-                    if matches!(action, Action::Show(Page::Settings)) {
-                        "\u{e713}"
-                    } else {
-                        "\u{e721}"
-                    },
-                ))
-            },
-        )
-        .child(label);
-    // GPUI accepts exactly one hover style per element, including overrides.
-    match action {
-        Action::AskRemove(_) => face
-            .bg(rgb(colors.stroke))
-            .text_color(rgb(colors.text))
-            .hover(|style| style.text_color(rgb(colors.danger))),
-        Action::Preference(Preference::AskLogout) => face
-            .bg(rgb(colors.warning))
-            .text_color(rgb(colors.danger))
-            .hover(|style| style.bg(rgb(colors.stroke))),
-        Action::Library(LibraryAction::Remove) | Action::Preference(Preference::Logout) => face
-            .bg(rgb(colors.danger))
-            .text_color(rgb(colors.background))
-            .font_weight(FontWeight::SEMIBOLD)
-            .hover(|style| style.bg(rgb(colors.danger))),
-        _ if selected => face
-            .bg(rgb(colors.accent))
-            .text_color(rgb(colors.ink))
-            .font_weight(FontWeight::SEMIBOLD)
-            .hover(|style| style.bg(rgb(colors.accent_hover))),
-        _ => face
-            .text_color(rgb(colors.muted))
-            .hover(|style| style.bg(rgb(colors.stroke)).text_color(rgb(colors.text))),
-    }
+        .bg(rgb(colors.elevated))
+        .child(vinyl(edge * 0.88, logo(edge * 0.18)))
+        .when_some(cover, |slot, cover| {
+            let id = cover.id();
+            slot.child(
+                img(cover)
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .rounded(radius)
+                    .object_fit(ObjectFit::Cover)
+                    .with_animation(("cover", id), motion::entrance(), |image, t| {
+                        image.opacity(t)
+                    }),
+            )
+        })
 }
 
 fn clock(seconds: f64) -> String {
@@ -1218,6 +1359,38 @@ fn clock(seconds: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "initializes the Windows GPUI text system"]
+    fn embedded_onest_covers_player_text() {
+        let app = application();
+        let text = app.text_system();
+        for weight in [
+            FontWeight::NORMAL,
+            FontWeight::MEDIUM,
+            FontWeight::SEMIBOLD,
+            FontWeight::BOLD,
+        ] {
+            let mut font = gpui::font(FONT_FAMILY);
+            font.weight = weight;
+            let id = text.resolve_font(&font);
+            assert_eq!(text.get_font_for_id(id), Some(font));
+            for ch in ('А'..='я').chain("ЁёBelyash MP0123456789:…".chars()) {
+                assert!(
+                    text.advance(id, type_size::META, ch).is_ok(),
+                    "{weight:?} {ch}"
+                );
+            }
+        }
+        let mut digits = gpui::font(FONT_FAMILY);
+        digits.features = ui::TABULAR.clone();
+        let id = text.resolve_font(&digits);
+        let width = |ch| text.layout_width(id, type_size::META, ch);
+        for digit in '1'..='9' {
+            assert_eq!(width(digit), width('0'));
+        }
+        assert!(width('0') * 3. + width('%') <= transport::VOLUME_LABEL_WIDTH);
+    }
 
     #[test]
     fn saved_track_can_render_remove_button() {
