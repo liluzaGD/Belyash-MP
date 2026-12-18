@@ -253,6 +253,26 @@ mod tests {
     }
 
     #[test]
+    fn minor_release_updates_previous_installations_once() {
+        let release = serde_json::json!({
+            "tag_name": "v1.1", "draft": false, "prerelease": false,
+            "assets": [{"name": SETUP, "state": "uploaded", "size": 1}]
+        });
+        let bytes = serde_json::to_vec(&release).unwrap();
+        assert_eq!(
+            repo().compare(&bytes, "1.0.0"),
+            Ok(Report::New {
+                version: "1.1".into(),
+                url: "https://github.com/owner/Belyash-MP/releases/download/v1.1/Belyash-MP-Setup.exe".into(),
+                installer: true,
+            })
+        );
+        for installed in ["1.1.0", "1.1.1", "1.10.0"] {
+            assert_eq!(repo().compare(&bytes, installed), Ok(Report::Current));
+        }
+    }
+
+    #[test]
     fn one_installer_is_enough_for_short_or_full_tags() {
         let mut reply = serde_json::json!({"tag_name":"v1.0","draft":false,"prerelease":false,"assets":[
             {"name":SETUP,"state":"uploaded","size":0,"browser_download_url":"https://example.org/wrong"}]});

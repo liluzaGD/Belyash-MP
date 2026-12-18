@@ -419,7 +419,7 @@ impl Player {
         } else if clearing {
             "Удаляем данные входа VK…"
         } else {
-            "Войди в официальной форме VK. Плеер сохранит сеанс и будет воспроизводить музыку сам."
+            "Войди через VK, чтобы открыть свою музыку и плейлисты. Плеер сохранит сеанс на этом компьютере."
         };
         let action = |id, label, action, selected| {
             button(id, label, Action::Access(action), selected, cx)
