@@ -1,7 +1,6 @@
 use super::transport::{ControlHint, sign};
 use super::*;
 use crate::playback::{RowResult, SearchState, SearchTrack};
-use std::time::Instant;
 
 #[derive(Clone, PartialEq)]
 struct Target {
@@ -15,7 +14,7 @@ struct Target {
 #[derive(Default)]
 pub(super) struct RowEdits {
     confirm: Option<Target>,
-    pending: Option<(Target, Instant)>,
+    pending: Option<Target>,
     failed: Option<Target>,
     token: u32,
 }
@@ -117,7 +116,7 @@ impl RowEdits {
             id: item.track.id.clone(),
             op,
         };
-        let busy = self.pending.as_ref().is_some_and(|(t, _)| t == &target);
+        let busy = self.pending.as_ref().is_some_and(|t| t == &target);
         let failed = self.failed.as_ref() == Some(&target);
         let confirming = self.confirm.as_ref() == Some(&target);
         let base = |name| {
@@ -243,6 +242,29 @@ impl RowEdits {
 }
 
 impl Player {
+    pub(super) fn edit_current(
+        &mut self,
+        id: String,
+        action: LibraryAction,
+        cx: &mut Context<Self>,
+    ) {
+        let op = match action {
+            LibraryAction::Add => "add",
+            LibraryAction::Remove => "remove",
+            LibraryAction::Restore => "restore",
+        };
+        self.edit_row(
+            Target {
+                source: "current",
+                serial: 0,
+                index: 0,
+                id,
+                op,
+            },
+            cx,
+        );
+    }
+
     fn edit_row(&mut self, target: Target, cx: &mut Context<Self>) {
         let e = &mut self.edits;
         if e.pending.is_some() {
@@ -251,43 +273,33 @@ impl Player {
         e.confirm = None;
         e.failed = None;
         e.token = e.token.wrapping_add(1);
-        if self.browser.as_ref().is_some_and(|b| {
-            b.edit_row(
-                e.token,
-                target.source,
-                target.serial,
-                target.index,
-                &target.id,
-                target.op,
-            )
-            .is_ok()
-        }) {
-            e.pending = Some((target, Instant::now()));
-        } else {
-            e.failed = Some(target);
+        if let Some(native) = &self.native {
+            let row = match target.source {
+                "current" => native.deck.current(),
+                "library" if self.catalog.serial == target.serial => {
+                    self.catalog.tracks.get(target.index)
+                }
+                "album" if self.catalog.serial == target.serial => Some(&self.catalog.album),
+                "search_header" if self.search.serial == target.serial => self.search.header(),
+                "search" | "artist_albums" if self.search.serial == target.serial => {
+                    self.search.tracks.get(target.index)
+                }
+                _ => None,
+            };
+            let Some(row) = row.filter(|r| r.track.id == target.id).cloned() else {
+                return;
+            };
+            let token = e.token;
+            let op = target.op;
+            e.pending = Some(target);
+            native.request(
+                cx,
+                move |p| p.edits.token == token,
+                move |api| api.edit(row, op),
+                move |p, result, cx| p.receive_edit(token, result, cx),
+            );
         }
         cx.notify();
-    }
-
-    pub(super) fn poll_edits(&mut self, cx: &mut Context<Self>) {
-        if self
-            .queue_pending
-            .as_ref()
-            .is_some_and(|(_, time)| time.elapsed() > Duration::from_secs(12))
-        {
-            self.queue_pending = None;
-            self.queue_failed = true;
-            cx.notify();
-        }
-        if let Some((_, time)) = self.edits.pending.as_ref()
-            && (time.elapsed() > Duration::from_secs(20)
-                || !self
-                    .browser
-                    .as_ref()
-                    .is_some_and(|b| b.read_row(self.edits.token).is_ok()))
-        {
-            self.receive_edit(self.edits.token, None, cx);
-        }
     }
 
     pub(super) fn receive_edit(
@@ -299,7 +311,7 @@ impl Player {
         if token != self.edits.token || matches!(&result,Some(r) if r.state==SearchState::Loading) {
             return;
         }
-        let Some((target, _)) = self.edits.pending.take() else {
+        let Some(target) = self.edits.pending.take() else {
             return;
         };
         if let Some(r) = result
@@ -331,11 +343,11 @@ impl Player {
                     && t.id.as_ref() == Some(&target.id)
                 {
                     t.save = save;
+                    t.library_id = r.library_id.clone();
                 }
-                if target.source == "search" {
+                if matches!(target.source, "search" | "current") {
                     self.catalog_changed(cx);
                 }
-                self.sample_playback();
             }
         } else {
             self.edits.failed = Some(target);
@@ -344,7 +356,16 @@ impl Player {
     }
 
     pub(super) fn sync_rows(&mut self, id: &str, library_id: Option<&str>, save: SaveState) {
-        for row in self.search.all_rows().chain(&mut self.catalog.tracks) {
+        let queue = self
+            .native
+            .iter_mut()
+            .flat_map(|native| native.deck.rows_mut());
+        for row in self
+            .search
+            .all_rows()
+            .chain(&mut self.catalog.tracks)
+            .chain(queue)
+        {
             if row.save.is_some()
                 && (row.track.id == id
                     || row.library_id.as_deref().unwrap_or(&row.track.id)

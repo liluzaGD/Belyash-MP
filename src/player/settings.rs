@@ -1,3 +1,4 @@
+use super::access::ClearKind;
 use super::*;
 use crate::{
     search_input::SearchInput,
@@ -17,7 +18,6 @@ pub(super) enum Preference {
     Light(bool),
     Accent(u32),
     Custom,
-    Filter,
     AskLogout,
     CancelLogout,
     Logout,
@@ -54,6 +54,9 @@ impl Player {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.settings.logout == Logout::Clearing {
+            return;
+        }
         match change {
             Preference::Light(light) => self.preferences.light = light,
             Preference::Accent(color) => self.preferences.accent = color,
@@ -65,7 +68,6 @@ impl Player {
                 };
                 self.preferences.accent = value;
             }
-            Preference::Filter => self.preferences.audio_filter = !self.preferences.audio_filter,
             Preference::AskLogout => {
                 self.settings.logout = Logout::Confirm;
                 window.focus(&self.focus, cx);
@@ -97,57 +99,50 @@ impl Player {
         if matches!(change, Preference::Light(_)) {
             brand::update_caption(window, self.preferences);
         }
-        if let Some(browser) = &self.browser {
-            browser.apply_settings(self.preferences);
-        }
         self.settings.save_failed = self.preferences.save().is_err();
         cx.refresh_windows();
     }
 
-    pub(super) fn start_logout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.settings.logout = Logout::Clearing;
-        self.reset_session(window, cx);
-        self.connect(window, cx);
+    fn start_logout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.store.clear().is_err() {
+            self.settings.logout = Logout::Failed;
+            cx.notify();
+            return;
+        }
+        // Stop native playback immediately, then clear the private WebView2
+        // profile that stores the official VK login cookies.
+        self.generation += 1;
+        self.native = None;
+        self.playback = Playback::default();
+        self.cover_task = None;
+        self.cover = None;
+        self.remove_confirmation = None;
+        self.queue = None;
+        self.queue_failed = false;
+        self.start_profile_clear(ClearKind::Logout, window, cx);
     }
 
-    pub(super) fn reset_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.access = Access::Checking;
+    pub(super) fn reset_session(&mut self, cx: &mut Context<Self>) {
+        self.generation += 1;
+        self.login_view = None;
+        self.login_error = None;
+        self.settings.logout = Logout::Idle;
+        self.access = Access::Guest;
         self.page = Page::NowPlaying;
-        window.focus(&self.focus, cx);
-        // Close the playing document before clearing the profile. Recreate
-        // account-specific views so no cached results survive a new sign-in.
-        self.browser = None;
-        self.connection = Connection::Loading;
-        self.can_go_back = false;
+        self.native = None;
         self.playback = Playback::default();
-        self.sample_pending = false;
         self.cover_task = None;
         self.cover = None;
         self.last_volume = 0.75;
         self.volume_drag = None;
         self.remove_confirmation = None;
         self.queue = None;
-        self.queue_pending = None;
         self.queue_failed = false;
         self.queue_scroll = Default::default();
         self.search = Search::new(cx);
         self.catalog = Catalog::new(cx);
         self.edits = Default::default();
-    }
-
-    pub(super) fn finish_logout(&mut self, success: bool, window: &Window, cx: &mut Context<Self>) {
-        if self.settings.logout != Logout::Clearing {
-            return;
-        }
-        if !success {
-            self.settings.logout = Logout::Failed;
-            self.fail("Не удалось выйти из VK. Повтори попытку в настройках.", cx);
-            return;
-        }
-        self.settings.logout = Logout::Idle;
-        self.access = Access::Guest;
-        self.connection = Connection::Ready;
-        self.layout_catalog(window, cx);
+        cx.notify();
     }
 
     pub(super) fn settings_content(&self, window: &Window, cx: &Context<Self>) -> Div {
@@ -282,42 +277,11 @@ impl Player {
                 )
                 .h(px(38.)),
             );
-        let enabled = prefs.audio_filter;
-        let filter = div()
-            .id("audio-filter")
-            .flex()
-            .items_center()
-            .gap(px(12.))
-            .cursor_pointer()
-            .child(div().text_color(rgb(c.muted)).child(if enabled {
-                "Включён"
-            } else {
-                "Выключен"
-            }))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .w(px(48.))
-                    .h(px(28.))
-                    .p(px(4.))
-                    .rounded_full()
-                    .bg(rgb(if enabled { c.accent } else { c.stroke }))
-                    .when(enabled, |pill| pill.justify_end())
-                    .child(div().size(px(20.)).rounded_full().bg(rgb(if enabled {
-                        c.ink
-                    } else {
-                        c.muted
-                    }))),
-            )
-            .on_click(cx.listener(|player, _, window, cx| {
-                player.act(Action::Preference(Preference::Filter), window, cx)
-            }));
         let account = match self.settings.logout {
             Logout::Confirm => row()
                 .child(label(
                     "Выйти из VK?",
-                    "Музыка остановится. Выход только в плеере.".into(),
+                    "Музыка остановится, плеер удалит сохранённый сеанс и данные входа.".into(),
                 ))
                 .child(
                     div()
@@ -349,7 +313,16 @@ impl Player {
             Logout::Idle => row()
                 .child(label(
                     "Аккаунт VK",
-                    "Сеансы в браузере и на телефоне сохранятся".into(),
+                    self.native.as_ref().map_or_else(
+                        || "Сеанс завершён".into(),
+                        |native| {
+                            format!(
+                                "id{} · Сеансы в обычном браузере сохранятся",
+                                native.user_id()
+                            )
+                            .into()
+                        },
+                    ),
                 ))
                 .child(button(
                     "logout",
@@ -415,16 +388,6 @@ impl Player {
                                 )
                                 .child(field),
                         ),
-                )
-                .child(
-                    card().child(
-                        row()
-                            .child(label(
-                                "Аудиофильтр",
-                                "Фильтровать запросы аудиорекламы".into(),
-                            ))
-                            .child(filter),
-                    ),
                 )
                 .child(card().child(self.update_settings(window, cx)))
                 .child(card().child(account))

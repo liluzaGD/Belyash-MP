@@ -22,7 +22,6 @@ pub const SWATCHES: [(u32, &str); 8] = [
 pub struct Settings {
     pub light: bool,
     pub accent: u32,
-    pub audio_filter: bool,
 }
 
 impl Default for Settings {
@@ -30,7 +29,6 @@ impl Default for Settings {
         Self {
             light: false,
             accent: SWATCHES[0].0,
-            audio_filter: true,
         }
     }
 }
@@ -41,7 +39,6 @@ pub fn app_dir() -> Result<PathBuf> {
 }
 
 fn profile_path(local: &Path) -> PathBuf {
-    // Keep WebView2 cookies and settings in place across branding changes.
     let current = local.join(crate::brand::SHORT_NAME);
     [
         current.clone(),
@@ -217,12 +214,7 @@ mod tests {
                 .into_iter()
                 .chain([0, 0xffffff, 0x101116, 0x777777, 0xf5f6fa])
             {
-                let p = Settings {
-                    light,
-                    accent,
-                    ..Default::default()
-                }
-                .palette();
+                let p = Settings { light, accent }.palette();
                 assert!(contrast(p.mark, p.panel) > 4.5);
                 assert!(contrast(p.mark, p.background) > 4.5);
                 assert!(contrast(p.ink, p.accent) > 4.5);
@@ -230,13 +222,12 @@ mod tests {
         }
     }
     #[test]
-    fn settings_can_be_updated_without_touching_a_webview_profile() {
+    fn settings_roundtrip() {
         let dir = env::temp_dir().join(format!("belyash-mp-prefs-test-{}", std::process::id()));
         Settings::default().write_to(&dir).unwrap();
         let prefs = Settings {
             light: true,
             accent: 0x165ca1,
-            audio_filter: false,
         };
         prefs.write_to(&dir).unwrap();
         let path = dir.join("settings.json");

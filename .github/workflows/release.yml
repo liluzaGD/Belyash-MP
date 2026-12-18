@@ -55,10 +55,8 @@ jobs:
           if (!$fxc) { throw 'Missing Windows SDK shader compiler' }
           "GPUI_FXC_PATH=$($fxc.FullName)" >> $env:GITHUB_ENV
 
-      - name: Test JavaScript and Rust
+      - name: Test Rust
         run: |
-          node --test tests/playback.test.cjs
-          if ($LASTEXITCODE) { throw 'JavaScript tests failed' }
           cargo test --locked --target x86_64-pc-windows-msvc
           if ($LASTEXITCODE) { throw 'Rust tests failed' }
 

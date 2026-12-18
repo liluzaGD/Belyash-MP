@@ -1,14 +1,11 @@
 use std::{sync::Arc, time::Duration};
 
 use gpui::{Image, ImageFormat};
-use serde::Deserialize;
 use ureq::tls::{TlsConfig, TlsProvider};
 use url::Url;
 
-#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Playback {
-    #[serde(default)]
-    pub signed_in: bool,
     pub track: Option<Track>,
     pub playing: bool,
     pub position: f64,
@@ -21,28 +18,25 @@ pub struct Playback {
     pub repeat: Option<Repeat>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Repeat {
     None,
     Queue,
     Audio,
 }
 
-#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Track {
     pub id: Option<String>,
     pub library_id: Option<String>,
     pub title: String,
     pub artist: String,
-    #[serde(default)]
     pub credits: Vec<ArtistCredit>,
     pub cover: Option<String>,
     pub save: SaveState,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum SaveState {
     Unavailable,
     Ready,
@@ -52,7 +46,6 @@ pub enum SaveState {
     Failed,
     Removing,
     Removed,
-    RemovedReadonly,
     RemoveFailed,
     Restoring,
     RestoreFailed,
@@ -66,16 +59,6 @@ pub enum LibraryAction {
 }
 
 impl LibraryAction {
-    pub fn script(self, id: &str) -> String {
-        let method = match self {
-            Self::Add => "saveTrack",
-            Self::Remove => "removeTrack",
-            Self::Restore => "restoreTrack",
-        };
-        let id = serde_json::Value::from(id);
-        format!("window.belyashPlayer?.{method}({id})")
-    }
-
     pub fn transition(self, state: SaveState) -> Option<(SaveState, SaveState)> {
         use SaveState::*;
         match (self, state) {
@@ -87,90 +70,74 @@ impl LibraryAction {
     }
 }
 
-#[derive(Deserialize)]
 pub struct Queue {
     pub title: String,
     pub current: Option<String>,
     pub tracks: Vec<QueueTrack>,
     pub partial: bool,
-    pub loading: bool,
     pub shuffled: bool,
-    pub playlist_order: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ArtistCredit {
     pub name: String,
     pub id: String,
 }
 
-#[derive(Clone, Default, Deserialize)]
+#[derive(Clone, Default)]
 pub struct QueueTrack {
     pub id: String,
     pub title: String,
     pub artist: String,
-    #[serde(default)]
     pub credits: Vec<ArtistCredit>,
     pub duration: f64,
 }
 
-#[derive(Clone, Copy, PartialEq, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Copy, PartialEq)]
 pub enum SearchState {
     Idle,
     Loading,
     Ready,
-    Login,
     Failed,
 }
 
-#[derive(Deserialize)]
 pub struct SearchResponse {
     pub state: SearchState,
-    #[serde(default)]
     pub missing: bool,
     pub focus: Option<usize>,
     pub tracks: Vec<SearchTrack>,
-    #[serde(default)]
     pub releases: Vec<SearchTrack>,
-    #[serde(default)]
     pub songs_failed: bool,
     pub album: Option<SearchTrack>,
-    #[serde(default)]
     pub partial: bool,
-    #[serde(default)]
     pub more: bool,
 }
 
-#[derive(Clone, Default, Deserialize)]
+#[derive(Clone, Default)]
 pub struct SearchTrack {
-    #[serde(flatten)]
+    pub source: Option<Arc<crate::vk::Source>>,
     pub track: QueueTrack,
     pub credit_note: Option<String>,
     pub cover: Option<String>,
-    #[serde(default)]
     pub editable: bool,
-    #[serde(default)]
     pub removable: bool,
-    #[serde(default, rename = "album")]
     pub is_album: bool,
-    #[serde(default)]
     pub is_artist: bool,
-    #[serde(default)]
     pub followed: bool,
-    #[serde(default)]
-    pub my_tracks: bool,
-    #[serde(default)]
     pub followable: bool,
-    #[serde(default)]
     pub restricted: bool,
     pub library_id: Option<String>,
     pub save: Option<SaveState>,
-    #[serde(skip)]
+    pub art_requested: bool,
     pub image: Option<Arc<Image>>,
 }
 
-#[derive(Deserialize)]
+impl SearchTrack {
+    pub fn missing_stream(&self) -> bool {
+        self.save.is_some() && self.source.as_ref().is_some_and(|s| s.stream.is_none())
+    }
+}
+
 pub struct RowResult {
     pub state: SearchState,
     pub save: Option<SaveState>,
@@ -189,22 +156,23 @@ pub enum Control {
     Volume(f64),
 }
 
-impl Control {
-    pub fn script(self) -> String {
-        let args = match self {
-            Self::Toggle => "'toggle'".into(),
-            Self::Previous => "'previous'".into(),
-            Self::Next => "'next'".into(),
-            Self::Shuffle => "'shuffle'".into(),
-            Self::Repeat => "'repeat'".into(),
-            Self::Seek(value) => format!("'seek', {}", value.clamp(0.0, 1.0)),
-            Self::Volume(value) => format!("'volume', {}", value.clamp(0.0, 1.0)),
-        };
-        format!("window.belyashPlayer?.command({args}) ?? false")
-    }
+pub fn cover_url(input: &str) -> Option<Url> {
+    trusted_url(
+        input,
+        &[
+            "userapi.com",
+            "vkuserphoto.ru",
+            "vkuser.net",
+            "vk-cdn.net",
+            "vk.ru",
+            "vk.com",
+            "mycdn.me",
+            "okcdn.ru",
+        ],
+    )
 }
 
-pub fn cover_url(input: &str) -> Option<Url> {
+pub fn trusted_url(input: &str, domains: &[&str]) -> Option<Url> {
     let url = Url::parse(input).ok()?;
     if url.scheme() != "https"
         || !url.username().is_empty()
@@ -214,24 +182,15 @@ pub fn cover_url(input: &str) -> Option<Url> {
         return None;
     }
     let host = url.host_str()?;
-    [
-        "userapi.com",
-        "vkuserphoto.ru",
-        "vkuser.net",
-        "vk-cdn.net",
-        "vk.ru",
-        "vk.com",
-        "mycdn.me",
-        "okcdn.ru",
-    ]
-    .iter()
-    .any(|domain| {
-        host == *domain
-            || host
-                .strip_suffix(domain)
-                .is_some_and(|prefix| prefix.ends_with('.'))
-    })
-    .then_some(url)
+    domains
+        .iter()
+        .any(|domain| {
+            host == *domain
+                || host
+                    .strip_suffix(domain)
+                    .is_some_and(|prefix| prefix.ends_with('.'))
+        })
+        .then_some(url)
 }
 
 pub fn load_cover(url: Url) -> Option<Arc<Image>> {

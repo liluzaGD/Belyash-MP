@@ -1,11 +1,11 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 #[cfg(windows)]
-mod audio_ads;
+mod auth;
 #[cfg(windows)]
 mod brand;
 #[cfg(windows)]
-mod browser;
+mod media;
 #[cfg(windows)]
 mod playback;
 #[cfg(windows)]
@@ -16,6 +16,10 @@ mod search_input;
 mod theme;
 #[cfg(windows)]
 mod updates;
+#[cfg(windows)]
+mod vk;
+#[cfg(windows)]
+mod web_auth;
 
 #[cfg(windows)]
 fn main() -> anyhow::Result<()> {
@@ -25,6 +29,6 @@ fn main() -> anyhow::Result<()> {
 
 #[cfg(not(windows))]
 fn main() -> std::process::ExitCode {
-    eprintln!("Для запуска нужны Windows и Microsoft Edge WebView2.");
+    eprintln!("Для запуска нужна Windows.");
     std::process::ExitCode::FAILURE
 }
