@@ -1,0 +1,53 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="720" height="720" viewBox="-360 -360 720 720">
+  <defs>
+    <linearGradient id="rim" x1="0" y1=".15" x2=".95" y2=".85">
+      <stop stop-color="#b9ddf9"/><stop offset=".23" stop-color="#364352"/>
+      <stop offset=".48" stop-color="#111722"/><stop offset=".8" stop-color="#7599b5"/>
+      <stop offset="1" stop-color="#2c3b4e"/>
+    </linearGradient>
+    <linearGradient id="vinyl" x1=".2" y1=".05" x2=".8" y2=".95">
+      <stop stop-color="#14191f"/><stop offset=".4" stop-color="#0b0c11"/>
+      <stop offset=".76" stop-color="#151a20"/><stop offset="1" stop-color="#090b0f"/>
+    </linearGradient>
+    <linearGradient id="light" x1="0" y1="0" x2="1" y2=".1">
+      <stop stop-color="#96dcff" stop-opacity="0"/>
+      <stop offset=".25" stop-color="#73b4ed" stop-opacity=".18"/>
+      <stop offset=".47" stop-color="#c5eaff" stop-opacity=".55"/>
+      <stop offset=".65" stop-color="#86c9ff" stop-opacity=".3"/>
+      <stop offset="1" stop-color="#3b9bee" stop-opacity="0"/>
+    </linearGradient>
+    <radialGradient id="label" cx=".2" cy=".1" r="1">
+      <stop stop-color="#93dfff"/><stop offset=".5" stop-color="#0f98d9"/>
+      <stop offset="1" stop-color="#004b6f"/>
+    </radialGradient>
+    <path id="ray" fill="url(#light)" d="M0 0 -178 -305 A353 353 0 0 1 178 -305Z"/>
+    <g id="band">
+      <circle r="337"/><circle r="332"/><circle r="327"/><circle r="322"/>
+      <circle r="317"/><circle r="312"/><circle r="307"/><circle r="302"/>
+    </g>
+    <g id="grooves">
+      <use xlink:href="#band"/>
+      <use xlink:href="#band" transform="scale(.856)"/>
+      <use xlink:href="#band" transform="scale(.73)"/>
+      <use xlink:href="#band" transform="scale(.62)"/>
+      <circle r="174"/><circle r="168"/><circle r="165"/><circle r="152"/>
+    </g>
+  </defs>
+  <circle r="356" fill="url(#vinyl)" stroke="url(#rim)" stroke-width="4"/>
+  <use xlink:href="#ray" transform="rotate(-42)"/>
+  <use xlink:href="#ray" transform="rotate(138)" opacity=".8"/>
+  <use xlink:href="#ray" transform="rotate(53) scale(.6 1)" opacity=".45"/>
+  <use xlink:href="#ray" transform="rotate(233) scale(.6 1)" opacity=".32"/>
+  <g fill="none">
+    <circle r="350" stroke="#010407" stroke-width="5"/>
+    <circle r="345" stroke="#8abbdc" stroke-opacity=".44"/>
+    <use xlink:href="#grooves" stroke="#010306" stroke-width="3" opacity=".7"/>
+    <use xlink:href="#grooves" transform="scale(.994)" stroke="#d6e4ff" stroke-width="1.2" opacity=".24"/>
+    <circle r="142" stroke="url(#rim)" stroke-width="2"/>
+  </g>
+  <g id="center">
+    <circle r="128" fill="url(#label)" stroke="#07090b" stroke-width="8"/>
+    <circle r="116" fill="none" stroke="#c9e6ff" stroke-width="2" opacity=".72"/>
+    <circle r="108" fill="none" stroke="#c9e6ff" stroke-width="4" stroke-dasharray="1 9" opacity=".65"/>
+  </g>
+</svg>

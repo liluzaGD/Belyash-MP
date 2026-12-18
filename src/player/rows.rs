@@ -1,4 +1,4 @@
-use super::transport::{ControlHint, sign};
+use super::transport::ControlHint;
 use super::*;
 use crate::playback::{RowResult, SearchState, SearchTrack};
 
@@ -26,21 +26,23 @@ impl RowEdits {
 
     pub(super) fn decorate(
         &self,
-        line: gpui::Stateful<Div>,
+        line: Animated,
         source: &'static str,
         serial: u32,
         index: usize,
         item: &SearchTrack,
         cx: &Context<Player>,
-    ) -> gpui::Stateful<Div> {
+    ) -> Animated {
         let colors = crate::theme::palette(cx);
         use SaveState::*;
         let (op, label, tip) = match item.save {
-            Some(Ready | Failed) => ("add", "+", "Добавить в мою музыку"),
-            Some(Saved | RemoveFailed) => ("remove", "−", "Удалить из моей музыки"),
-            Some(Removed | RestoreFailed) => ("restore", "↶", "Восстановить в моей музыке"),
-            Some(Saving | Removing | Restoring) => return line.child("…"),
-            Some(SavedReadonly) => return line.child("✓"),
+            Some(Ready | Failed) => ("add", "", "Добавить в мою музыку"),
+            Some(Saved | RemoveFailed) => ("remove", "", "Удалить из моей музыки"),
+            Some(Removed | RestoreFailed) => ("restore", "", "Восстановить в моей музыке"),
+            Some(Saving | Removing | Restoring) => {
+                return line.child(Icon::Pending.render(20., colors.muted));
+            }
+            Some(SavedReadonly) => return line.child(Icon::Saved.render(20., colors.disabled)),
             None if item.is_artist && !matches!(source, "search_header" | "library") => {
                 return line;
             }
@@ -58,7 +60,7 @@ impl RowEdits {
                 return line.child(
                     div()
                         .flex_none()
-                        .text_size(px(12.))
+                        .text_size(type_size::META)
                         .text_color(rgb(colors.muted))
                         .child("Подписка недоступна"),
                 );
@@ -66,7 +68,7 @@ impl RowEdits {
             None if item.restricted => {
                 return line.child(
                     div()
-                        .text_size(px(12.))
+                        .text_size(type_size::META)
                         .text_color(rgb(colors.muted))
                         .child("Только слушать"),
                 );
@@ -74,9 +76,9 @@ impl RowEdits {
             None if item.followable => (
                 "follow",
                 if source == "album" {
-                    "+  Альбом в мою музыку"
+                    "Альбом в мою музыку"
                 } else {
-                    "+  Добавить"
+                    "Добавить"
                 },
                 if item.is_album {
                     "Добавить альбом в мою музыку"
@@ -88,9 +90,13 @@ impl RowEdits {
                 return line.child(
                     div()
                         .flex_none()
-                        .text_size(px(13.))
+                        .text_size(type_size::META)
                         .text_color(rgb(colors.mark))
-                        .child("✓  В моей музыке"),
+                        .flex()
+                        .items_center()
+                        .gap(px(5.))
+                        .child(Icon::Check.render(16., colors.mark))
+                        .child("В моей музыке"),
                 );
             }
             None if item.removable && item.editable => {
@@ -122,20 +128,22 @@ impl RowEdits {
         let base = |name| {
             div()
                 .id((name, index))
+                .animated()
                 .flex_none()
                 .flex()
                 .items_center()
                 .justify_center()
                 .h(px(32.))
-                .rounded(px(9.))
-                .text_size(px(13.))
+                .rounded(px(10.))
+                .text_size(type_size::CONTROL)
+                .font_weight(FontWeight::SEMIBOLD)
                 .text_color(rgb(colors.muted))
                 .cursor_pointer()
         };
         let line = line.when(failed, |l| {
             l.child(
                 div()
-                    .text_size(px(12.))
+                    .text_size(type_size::META)
                     .text_color(rgb(colors.danger))
                     .child("Ошибка VK"),
             )
@@ -144,7 +152,7 @@ impl RowEdits {
             return line.child(
                 base("row-busy")
                     .w(px(32.))
-                    .child("…")
+                    .child(Icon::Pending.render(20., colors.muted))
                     .on_click(|_, _, cx| cx.stop_propagation()),
             );
         }
@@ -166,13 +174,13 @@ impl RowEdits {
                     .items_center()
                     .gap(px(6.))
                     .flex_none()
-                    .child(div().text_size(px(13.)).child(question))
+                    .child(div().text_size(type_size::CONTROL).child(question))
                     .child(
                         base("row-yes")
                             .px(px(10.))
                             .bg(rgb(colors.warning))
                             .text_color(rgb(colors.danger))
-                            .hover(|style| style.bg(rgb(colors.stroke)))
+                            .smooth_hover(|style| style.bg(rgb(colors.stroke)))
                             .child("Да")
                             .on_click(cx.listener(move |p, _, _, cx| {
                                 cx.stop_propagation();
@@ -184,7 +192,7 @@ impl RowEdits {
                     .child(
                         base("row-no")
                             .px(px(8.))
-                            .hover(|style| {
+                            .smooth_hover(|style| {
                                 style.bg(rgb(colors.stroke)).text_color(rgb(colors.text))
                             })
                             .child("Отмена")
@@ -200,7 +208,7 @@ impl RowEdits {
         }
         let button = base("row-library")
             .tooltip(move |_, cx| cx.new(|_| ControlHint(tip)).into())
-            .hover(|style| {
+            .smooth_hover(|style| {
                 style
                     .bg(rgb(colors.tint_hover))
                     .text_color(rgb(colors.text))
@@ -219,24 +227,26 @@ impl RowEdits {
                 }
                 cx.notify();
             }));
-        line.child(match label {
-            "+" | "−" => button
+        line.child(match op {
+            "add" => button
                 .w(px(32.))
-                .rounded_full()
-                .bg(rgb(colors.tint))
-                .child(sign(label == "+", colors.mark)),
-            "↶" => button
+                .child(Icon::Add.render(21., colors.secondary)),
+            "remove" => button
                 .w(px(32.))
-                .rounded_full()
+                .child(Icon::Saved.render(20., colors.muted)),
+            "restore" => button
+                .w(px(32.))
                 .bg(rgb(colors.tint))
-                .text_size(px(19.))
-                .child(label),
-            _ if matches!(op, "follow" | "subscribe") => button
+                .child(Icon::Restore.render(20., colors.mark)),
+            "follow" | "subscribe" => button
                 .px(px(12.))
-                .bg(rgb(colors.tint))
-                .text_color(rgb(colors.mark))
+                .bg(rgb(colors.tonal))
+                .text_color(rgb(colors.on_tonal))
+                .when(op == "follow", |v| {
+                    v.gap(px(6.)).child(Icon::Plus.render(16., colors.on_tonal))
+                })
                 .child(label),
-            _ => button.px(px(10.)).bg(rgb(colors.stroke)).child(label),
+            _ => button.px(px(10.)).bg(rgb(colors.elevated)).child(label),
         })
     }
 }

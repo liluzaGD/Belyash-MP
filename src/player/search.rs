@@ -3,7 +3,7 @@ use crate::{
     playback::{SearchResponse, SearchState, SearchTrack},
     search_input::SearchInput,
 };
-use gpui::{Entity, UniformListScrollHandle};
+use gpui::Entity;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(super) enum SearchKind {
@@ -49,9 +49,9 @@ struct ParentResults {
     state: SearchState,
     partial: bool,
     rows: Vec<SearchTrack>,
-    scroll: UniformListScrollHandle,
+    scroll: motion::ListScroll,
     alternate: Vec<SearchTrack>,
-    alternate_scroll: UniformListScrollHandle,
+    alternate_scroll: motion::ListScroll,
     artist_albums: bool,
     artist_songs_failed: bool,
     focus_row: Option<usize>,
@@ -81,11 +81,11 @@ pub(super) struct Search {
     artist_albums: bool,
     artist_songs_failed: bool,
     pub(super) alternate: Vec<SearchTrack>,
-    alternate_scroll: UniformListScrollHandle,
+    alternate_scroll: motion::ListScroll,
     query: String,
     pub(super) tracks: Vec<SearchTrack>,
     state: SearchState,
-    scroll: UniformListScrollHandle,
+    scroll: motion::ListScroll,
     requested: bool,
 }
 
@@ -200,6 +200,18 @@ impl Search {
         self.focus_row = parent.focus_row;
         self.missing = parent.missing;
         Some(parent.page)
+    }
+
+    pub(super) fn return_to_results(&mut self) {
+        while self.pop().is_some() {}
+    }
+
+    pub(super) fn leave_queue_links(&mut self) {
+        while let Some(page) = self.pop() {
+            if page == Page::NowPlaying {
+                break;
+            }
+        }
     }
 
     pub(super) fn leave_links(&mut self) {
@@ -338,9 +350,7 @@ impl Player {
                 .position(|row| row.track.id == id || row.library_id.as_deref() == Some(id))
         {
             self.search.focus_row = Some(index);
-            self.search
-                .scroll
-                .scroll_to_item_strict(index, gpui::ScrollStrategy::Center);
+            self.search.scroll.center(index, Some((window, cx)));
             cx.notify();
             return;
         }
@@ -506,9 +516,7 @@ impl Player {
             search.tracks = response.tracks;
             search.focus_row = response.focus.filter(|&i| i < search.tracks.len());
             if let Some(index) = search.focus_row {
-                search
-                    .scroll
-                    .scroll_to_item_strict(index, gpui::ScrollStrategy::Center);
+                search.scroll.center(index, None);
             }
         } else {
             search.state = SearchState::Failed;
@@ -540,6 +548,70 @@ impl Player {
         cx.notify();
     }
 
+    // Keep paging separate from the category tabs so both fit at the minimum window width.
+    pub(super) fn search_pages(&self, cx: &Context<Self>) -> Option<Div> {
+        let search = &self.search;
+        if search.in_collection() || search.state != SearchState::Ready {
+            return None;
+        }
+        let colors = palette(cx);
+        let count = search.tracks.len();
+        let start = search.page as usize * 50;
+        let range = if search.page > 0 || search.more {
+            format!("{}–{}", start + 1, start + count)
+        } else {
+            format!("Найдено {count}")
+        };
+        Some(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(12.))
+                .when(search.page > 0, |row| {
+                    row.child(
+                        button(
+                            "prev-search",
+                            "",
+                            Action::SearchPage(search.page - 1),
+                            false,
+                            cx,
+                        )
+                        .size(px(40.))
+                        .px(px(0.))
+                        .child(Icon::Back.render(19., colors.secondary))
+                        .tooltip(|_, cx| {
+                            cx.new(|_| transport::ControlHint("Предыдущая страница"))
+                                .into()
+                        }),
+                    )
+                })
+                .when(count > 0, |row| {
+                    row.child(
+                        div()
+                            .text_size(type_size::META)
+                            .text_color(rgb(colors.muted))
+                            .child(range),
+                    )
+                })
+                .when(search.more, |row| {
+                    row.child(
+                        button(
+                            "next-search",
+                            "Дальше",
+                            Action::SearchPage(search.page + 1),
+                            false,
+                            cx,
+                        )
+                        .child(Icon::Forward.render(19., colors.secondary))
+                        .tooltip(|_, cx| {
+                            cx.new(|_| transport::ControlHint("Следующая страница"))
+                                .into()
+                        }),
+                    )
+                }),
+        )
+    }
+
     pub(super) fn search_content(&self, window: &Window, cx: &Context<Self>) -> Div {
         let colors = crate::theme::palette(cx);
         let search = &self.search;
@@ -560,23 +632,22 @@ impl Player {
                     "search-back",
                     if matches!(parent.destination, Destination::Link { .. }) {
                         match parent.page {
-                            Page::NowPlaying if self.queue.is_some() => "←  К очереди",
-                            Page::NowPlaying => "←  К плееру",
-                            Page::Library => "←  К медиатеке",
-                            _ => "←  Назад",
+                            Page::NowPlaying if self.queue.is_some() => "К очереди",
+                            Page::NowPlaying => "К плееру",
+                            Page::Library => "К медиатеке",
+                            _ => "Назад",
                         }
                     } else if search.parents.len() > 1 {
-                        "←  К исполнителю"
+                        "К исполнителю"
                     } else {
-                        "←  К результатам"
+                        "К результатам"
                     },
                     Action::SearchBack,
                     false,
                     cx,
                 )
                 .self_start()
-                .h(px(32.))
-                .text_size(px(13.)),
+                .h(px(36.)),
             )
             .child(
                 div()
@@ -604,7 +675,9 @@ impl Player {
                                         .rounded(px(if item.is_artist { 32. } else { 11. })),
                                 )
                             })
-                            .when(item.image.is_none(), |el| el.child(logo(40.))),
+                            .when(item.image.is_none(), |el| {
+                                el.child(cover_icon(item).render(32., colors.mark))
+                            }),
                     )
                     .child(
                         div()
@@ -615,7 +688,7 @@ impl Player {
                             .gap(px(5.))
                             .child(
                                 div()
-                                    .text_size(px(20.))
+                                    .text_size(type_size::SECTION)
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_ellipsis()
                                     .child(item.track.title.clone()),
@@ -629,7 +702,8 @@ impl Player {
                                     .flex()
                                     .items_center()
                                     .gap(px(6.))
-                                    .id("search-subscribe"),
+                                    .id("search-subscribe")
+                                    .animated(),
                                 "search_header",
                                 search.serial,
                                 0,
@@ -640,8 +714,7 @@ impl Player {
                         .when(count > 0 && !search.collections(), |row| {
                             row.child(
                                 button("play-search", "Слушать", Action::PlaySearch, true, cx)
-                                    .h(px(36.))
-                                    .text_size(px(13.)),
+                                    .h(px(36.)),
                             )
                         })
                     }),
@@ -664,27 +737,27 @@ impl Player {
                             .gap(px(7.))
                             .pb(px(10.))
                             .child(
-                                button(
+                                pill(
                                     "artist-popular",
                                     "Популярные треки",
+                                    Icon::Music,
                                     Action::ArtistAlbums(false),
                                     !albums,
                                     cx,
                                 )
-                                .h(px(34.))
-                                .text_size(px(13.))
+                                .h(px(36.))
                                 .child(format!("  {popular}")),
                             )
                             .child(
-                                button(
+                                pill(
                                     "artist-albums",
                                     "Альбомы",
+                                    Icon::Album,
                                     Action::ArtistAlbums(true),
                                     albums,
                                     cx,
                                 )
-                                .h(px(34.))
-                                .text_size(px(13.))
+                                .h(px(36.))
                                 .child(format!("  {releases}")),
                             ),
                     )
@@ -710,44 +783,33 @@ impl Player {
                     .gap(px(12.))
                     .flex_none()
                     .child(
-                        div()
-                            .flex()
+                        input_frame(colors, &field.focus, window, false)
                             .flex_1()
-                            .min_w(px(0.))
-                            .items_center()
-                            .h(px(50.))
-                            .gap(px(12.))
-                            .pl(px(16.))
+                            .h(px(48.))
                             .pr(px(6.))
-                            .bg(rgb(colors.panel))
-                            .rounded(px(13.))
-                            .border_1()
-                            .border_color(rgb(if focused { colors.mark } else { colors.stroke }))
                             .child(
-                                div()
-                                    .font_family(CONTROL_FONT)
-                                    .text_size(px(17.))
-                                    .text_color(rgb(if focused {
-                                        colors.mark
-                                    } else {
-                                        colors.muted
-                                    }))
-                                    .child("\u{e721}"),
+                                Icon::Search
+                                    .render(21., if focused { colors.mark } else { colors.muted }),
                             )
                             .child(search.input.clone())
                             .when(!field.text.is_empty(), |row| {
                                 row.child(
-                                    button("clear-search", "×", Action::ClearSearch, false, cx)
-                                        .text_size(px(20.)),
+                                    button("clear-search", "", Action::ClearSearch, false, cx)
+                                        .size(px(36.))
+                                        .px(px(0.))
+                                        .tooltip(|_, cx| {
+                                            cx.new(|_| transport::ControlHint("Очистить поиск"))
+                                                .into()
+                                        }),
                                 )
                             }),
                     )
                     .child(
                         button("submit-search", "Найти", Action::Find, true, cx)
-                            .h(px(50.))
+                            .h(px(48.))
                             .w(px(108.))
                             .justify_center()
-                            .rounded(px(13.)),
+                            .rounded(px(tokens::R_XS)),
                     ),
             )
             .child(
@@ -767,63 +829,27 @@ impl Player {
                         ]
                         .into_iter()
                         .map(|kind| {
-                            button(
+                            pill(
                                 kind.key(),
                                 kind.name(),
+                                match kind {
+                                    SearchKind::Tracks => Icon::Music,
+                                    SearchKind::Artists => Icon::Artist,
+                                    SearchKind::Albums => Icon::Album,
+                                    SearchKind::Playlists => Icon::Queue,
+                                },
                                 Action::SearchKind(kind),
                                 kind == search.kind,
                                 cx,
                             )
-                            .h(px(34.))
-                            .text_size(px(13.))
                         }),
-                    )
-                    .child(div().flex_1())
-                    .when(search.state == SearchState::Ready && search.page > 0, |r| {
-                        r.child(
-                            button(
-                                "prev-search",
-                                "←",
-                                Action::SearchPage(search.page - 1),
-                                false,
-                                cx,
-                            )
-                            .h(px(32.)),
-                        )
-                    })
-                    .when(search.state == SearchState::Ready && count > 0, |r| {
-                        let start = search.page as usize * 50;
-                        let range = if search.page > 0 || search.more {
-                            format!("{}–{}", start + 1, start + count)
-                        } else {
-                            count.to_string()
-                        };
-                        r.child(
-                            div()
-                                .text_size(px(13.))
-                                .text_color(rgb(colors.muted))
-                                .child(range),
-                        )
-                    })
-                    .when(search.state == SearchState::Ready && search.more, |r| {
-                        r.child(
-                            button(
-                                "next-search",
-                                "Дальше  →",
-                                Action::SearchPage(search.page + 1),
-                                false,
-                                cx,
-                            )
-                            .h(px(32.))
-                            .text_size(px(13.)),
-                        )
-                    }),
+                    ),
             )
         };
         if search.state != SearchState::Ready || count == 0 {
             let (icon, title, subtitle) = match search.state {
                 SearchState::Idle => (
-                    "\u{e721}",
+                    Icon::Search,
                     "Поиск музыки",
                     match search.kind {
                         SearchKind::Tracks => {
@@ -839,7 +865,7 @@ impl Player {
                     },
                 ),
                 SearchState::Loading => (
-                    "\u{e895}",
+                    Icon::Loading,
                     if search.on_artist() {
                         "Загружаем страницу исполнителя…"
                     } else if search.in_collection() {
@@ -850,27 +876,27 @@ impl Player {
                     "Получаем данные из VK.",
                 ),
                 SearchState::Ready if search.on_artist() && search.artist_albums => (
-                    "\u{e8d6}",
+                    Icon::Album,
                     "Нет доступных альбомов",
                     "VK не вернул релизов этого исполнителя.",
                 ),
                 SearchState::Ready if search.on_artist() && search.artist_songs_failed => (
-                    "\u{e711}",
+                    Icon::Warning,
                     "Не удалось загрузить популярные треки",
                     "Открой альбомы или зайди на страницу исполнителя ещё раз.",
                 ),
                 SearchState::Ready if search.in_collection() => (
-                    "\u{e8d6}",
+                    Icon::Music,
                     "Нет доступных треков",
                     "Попробуй открыть другую подборку.",
                 ),
                 SearchState::Ready => (
-                    "\u{e8d6}",
+                    Icon::Search,
                     "Ничего не найдено",
                     "Проверь написание или попробуй другой запрос.",
                 ),
                 SearchState::Failed if search.missing => (
-                    "\u{e8d6}",
+                    Icon::Music,
                     if search.on_artist() {
                         "Карточка исполнителя недоступна"
                     } else {
@@ -879,7 +905,7 @@ impl Player {
                     "Нажми «Назад» или Esc, чтобы вернуться.",
                 ),
                 SearchState::Failed if search.in_collection() => (
-                    "\u{e711}",
+                    Icon::Warning,
                     if search.on_artist() {
                         "Не удалось открыть исполнителя"
                     } else {
@@ -888,7 +914,7 @@ impl Player {
                     "Вернись к результатам и попробуй снова.",
                 ),
                 SearchState::Failed => (
-                    "\u{e711}",
+                    Icon::Warning,
                     "Не удалось выполнить поиск",
                     "Проверь подключение и повтори запрос.",
                 ),
@@ -907,17 +933,14 @@ impl Player {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .rounded(px(21.))
+                            .rounded(px(tokens::R_MD))
                             .bg(rgb(colors.tint))
-                            .text_color(rgb(colors.mark))
-                            .font_family(CONTROL_FONT)
-                            .text_size(px(28.))
-                            .child(icon),
+                            .child(icon.render(32., colors.mark)),
                     )
                     .child(
                         div()
                             .mt(px(6.))
-                            .text_size(px(23.))
+                            .text_size(type_size::SECTION)
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(title),
                     )
@@ -934,14 +957,14 @@ impl Player {
                         .collect::<Vec<_>>()
                 }),
             )
-            .track_scroll(&search.scroll)
+            .smooth_scroll(&search.scroll)
             .flex_1()
             .min_h(px(0.))
             .w_full(),
         )
     }
 
-    fn search_row(&mut self, index: usize, cx: &mut Context<Self>) -> Option<gpui::Stateful<Div>> {
+    fn search_row(&mut self, index: usize, cx: &mut Context<Self>) -> Option<Animated> {
         let colors = crate::theme::palette(cx);
         let serial = self.search.serial;
         let collection = self.search.collections();
@@ -970,11 +993,9 @@ impl Player {
         let current =
             !collection && self.playback.track.as_ref().and_then(|t| t.id.as_ref()) == Some(&t.id);
         let icon = if collection {
-            "\u{e76c}"
-        } else if current && self.playback.playing {
-            "\u{e769}"
+            Icon::Open
         } else {
-            "\u{e768}"
+            Icon::playback(current && self.playback.playing)
         };
         Some(
             self.edits
@@ -1029,14 +1050,26 @@ pub(super) fn request_art(
     .detach();
 }
 
+fn cover_icon(row: &SearchTrack) -> Icon {
+    if row.is_artist {
+        Icon::Artist
+    } else if row.is_album {
+        Icon::Album
+    } else if row.save.is_none() {
+        Icon::Queue
+    } else {
+        Icon::Music
+    }
+}
+
 pub(super) fn track_line(
     index: usize,
     row: &SearchTrack,
     current: bool,
-    icon: &'static str,
+    icon: Icon,
     clickable: bool,
     cx: &Context<Player>,
-) -> gpui::Stateful<Div> {
+) -> Animated {
     let colors = crate::theme::palette(cx);
     let t = &row.track;
     let id = clickable.then_some(t.id.as_str());
@@ -1045,7 +1078,7 @@ pub(super) fn track_line(
         .size(px(42.))
         .rounded(px(if row.is_artist { 21. } else { 9. }))
         .overflow_hidden()
-        .bg(rgb(colors.tint))
+        .bg(rgb(colors.elevated))
         .flex()
         .items_center()
         .justify_center()
@@ -1057,39 +1090,50 @@ pub(super) fn track_line(
                 .object_fit(ObjectFit::Cover)
                 .rounded(px(if row.is_artist { 21. } else { 9. })),
         ),
-        None => cover.child(logo(27.)),
+        None => cover.child(cover_icon(row).render(22., colors.mark)),
     };
     div()
         .id(("found-track", index))
-        .h(px(62.))
+        .animated()
+        .h(px(64.))
         .w_full()
         .px(px(12.))
-        .rounded(px(10.))
+        .rounded(px(tokens::R_XS))
         .flex()
         .items_center()
         .gap(px(14.))
         .cursor_pointer()
         .when(current, |el| el.bg(rgb(colors.tint)))
-        .hover(|style| style.bg(rgb(colors.hover)))
+        .smooth_hover(|style| {
+            style.bg(rgb(if current {
+                colors.tint_hover
+            } else {
+                colors.hover
+            }))
+        })
         .child(
             div()
                 .w(px(22.))
-                .font_family(CONTROL_FONT)
-                .text_size(px(15.))
-                .text_color(rgb(if current { colors.mark } else { colors.muted }))
-                .child(icon),
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(icon.render(
+                    if matches!(icon, Icon::Play | Icon::Pause) {
+                        17.
+                    } else {
+                        20.
+                    },
+                    if current { colors.mark } else { colors.muted },
+                )),
         )
         .child(cover)
         .child(
-            div()
-                .min_w(px(0.))
+            ui::track_labels()
                 .flex_1()
-                .flex()
-                .flex_col()
-                .gap(px(2.))
                 .child(links::title(
                     div()
                         .text_ellipsis()
+                        .text_size(type_size::BODY)
                         .text_color(rgb(if current { colors.mark } else { colors.text }))
                         .font_weight(FontWeight::SEMIBOLD),
                     &t.title,
@@ -1099,9 +1143,8 @@ pub(super) fn track_line(
                 .child(links::byline(row, id, cx)),
         )
         .child(
-            div()
+            ui::numeric_label()
                 .text_color(rgb(colors.muted))
-                .text_size(px(13.))
                 .child(if row.missing_stream() {
                     "Нет потока".to_owned()
                 } else if t.duration > 0. {

@@ -346,7 +346,12 @@ impl Render for SearchInput {
                             underline: None,
                             strikethrough: None,
                         };
-                        let line = window.text_system().shape_line(text, px(16.), &[run], None);
+                        let line = window.text_system().shape_line(
+                            text,
+                            crate::theme::type_size::BODY,
+                            &[run],
+                            None,
+                        );
                         let caret_x = line.x_for_index(field.caret);
                         let width = (bounds.size.width - px(3.)).max(px(0.));
                         let scroll = field
