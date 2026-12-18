@@ -6,14 +6,9 @@ use gpui::{
     SharedString, Task, TitlebarOptions, Window, WindowBounds, WindowOptions, div, img,
     linear_color_stop, linear_gradient, prelude::*, px, relative, rgb, rgba, size,
 };
-use wry::{
-    Rect,
-    dpi::{LogicalPosition, LogicalSize},
-};
 
 use crate::{
     brand::{self, SHORT_NAME, TITLE, logo},
-    browser::{BrowserEvent, MUSIC_URL, MusicBrowser},
     playback::{
         Control, LibraryAction, Playback, Queue, Repeat, SaveState, Track, cover_url, load_cover,
     },
@@ -23,6 +18,7 @@ use crate::{
 mod access;
 mod library;
 mod links;
+mod native;
 mod rows;
 mod search;
 mod settings;
@@ -78,13 +74,6 @@ enum Page {
     Search,
     Library,
     Settings,
-    Vk,
-}
-
-enum Connection {
-    Loading,
-    Ready,
-    Failed(SharedString),
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -110,51 +99,44 @@ enum Action {
     ArtistAlbums(bool),
     PlaySearch,
     ClearSearch,
-    Back,
-    Reload,
-    External,
     Preference(Preference),
     Playback(Control),
     Mute,
 }
 
-enum QueuePanel {
-    Loading,
-    Open(Queue),
-    Unavailable,
-}
-
 struct Player {
     access: Access,
-    access_started: std::time::Instant,
+    login_error: Option<&'static str>,
+    login_view: Option<crate::web_auth::AuthView>,
     profile: Option<std::path::PathBuf>,
+    store: crate::auth::Store,
     page: Page,
-    connection: Connection,
-    browser: Option<MusicBrowser>,
+    native: Option<native::Native>,
     generation: u64,
     preferences: Settings,
     settings: SettingsView,
     updates: UpdateView,
-    can_go_back: bool,
     focus: FocusHandle,
     playback: Playback,
-    sample_pending: bool,
     last_volume: f64,
     volume_drag: Option<Bounds<Pixels>>,
     cover: Option<Arc<Image>>,
     cover_task: Option<Task<()>>,
-    queue: Option<QueuePanel>,
+    queue: Option<Queue>,
     queue_scroll: gpui::UniformListScrollHandle,
     remove_confirmation: Option<(String, LibrarySlot)>,
     search: Search,
     catalog: Catalog,
     edits: rows::RowEdits,
-    queue_pending: Option<(String, std::time::Instant)>,
     queue_failed: bool,
 }
 
 impl Player {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        Self::with_store(window, cx, crate::auth::Store::local())
+    }
+
+    fn with_store(window: &mut Window, cx: &mut Context<Self>, store: crate::auth::Store) -> Self {
         let preferences = Settings::load();
         cx.set_global(preferences.palette());
         brand::install_icons(window);
@@ -166,32 +148,31 @@ impl Player {
         let mut scale = window.scale_factor();
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
-        cx.observe_window_bounds(window, move |player, window, cx| {
+        cx.observe_window_bounds(window, move |player, window, _| {
             if window.scale_factor() != scale {
                 scale = window.scale_factor();
                 brand::install_icons(window);
             }
-            player.layout_catalog(window, cx);
+            player.layout_login(window);
         })
         .detach();
-        cx.defer_in(window, Player::connect);
+        cx.defer_in(window, Player::restore_session);
         cx.defer_in(window, |player, _, cx| player.schedule_updates(cx));
 
         Self {
             access: Access::Checking,
-            access_started: std::time::Instant::now(),
+            login_error: None,
+            login_view: None,
             profile: None,
+            store,
             page: Page::NowPlaying,
-            connection: Connection::Loading,
-            browser: None,
+            native: None,
             generation: 0,
             preferences,
             settings: SettingsView::new(cx),
             updates: UpdateView::new(cx),
-            can_go_back: false,
             focus,
             playback: Playback::default(),
-            sample_pending: false,
             last_volume: 0.75,
             volume_drag: None,
             cover: None,
@@ -202,215 +183,8 @@ impl Player {
             search: Search::new(cx),
             catalog: Catalog::new(cx),
             edits: Default::default(),
-            queue_pending: None,
             queue_failed: false,
         }
-    }
-
-    fn connect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.generation += 1;
-        let generation = self.generation;
-        let clearing = self.settings.logout == Logout::Clearing;
-        let (sender, receiver) = async_channel::unbounded();
-        self.access_started = std::time::Instant::now();
-        let browser = match MusicBrowser::new(
-            window,
-            self.browser_bounds(window),
-            sender,
-            self.profile.as_deref(),
-        ) {
-            Ok(browser) => browser,
-            Err(error) => {
-                if clearing {
-                    self.settings.logout = Logout::Failed;
-                }
-                self.fail(format!("{error:#}"), cx);
-                return;
-            }
-        };
-        browser.apply_settings(self.preferences);
-        let opening = if clearing {
-            browser.clear_session()
-        } else {
-            browser
-                .view
-                .load_url(MUSIC_URL)
-                .map_err(anyhow::Error::from)
-        };
-        self.browser = Some(browser);
-        cx.spawn_in(window, async move |player, cx| {
-            while let Ok(event) = receiver.recv().await {
-                if !player
-                    .update_in(cx, |player, window, cx| {
-                        if generation != player.generation {
-                            return false;
-                        }
-                        player.on_browser_event(event, window, cx);
-                        true
-                    })
-                    .unwrap_or(false)
-                {
-                    break;
-                }
-            }
-        })
-        .detach();
-
-        // Request snapshots from Rust so the playback display still updates when the catalog is hidden.
-        let timer = cx.background_executor().clone();
-        cx.spawn_in(window, async move |player, cx| {
-            loop {
-                timer.timer(Duration::from_millis(650)).await;
-                if !player
-                    .update_in(cx, |player, _, cx| {
-                        if generation != player.generation {
-                            return false;
-                        }
-                        player.check_access_timeout(cx);
-                        player.sample_playback();
-                        if player.access == Access::Active {
-                            player.poll_search(cx);
-                            player.poll_catalog(cx);
-                            player.poll_edits(cx);
-                        }
-                        true
-                    })
-                    .unwrap_or(false)
-                {
-                    break;
-                }
-            }
-        })
-        .detach();
-
-        if let Err(error) = opening {
-            if clearing {
-                self.settings.logout = Logout::Failed;
-            }
-            self.fail(format!("Не удалось открыть VK Музыку. {error}"), cx);
-        }
-    }
-
-    fn sample_playback(&mut self) {
-        if matches!(self.access, Access::Checking | Access::Active)
-            && !self.sample_pending
-            && matches!(self.connection, Connection::Ready)
-            && let Some(browser) = &self.browser
-        {
-            self.sample_pending = browser.sample_playback().is_ok();
-            if let Some(QueuePanel::Open(queue)) = &mut self.queue
-                && queue.loading
-            {
-                // A response re-arms polling only while VK is loading more tracks.
-                queue.loading = false;
-                let _ = browser.read_queue(false);
-            }
-        }
-    }
-
-    fn on_browser_event(
-        &mut self,
-        event: BrowserEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        match event {
-            BrowserEvent::SessionCleared(success) => self.finish_logout(success, window, cx),
-            _ if matches!(self.settings.logout, Logout::Clearing | Logout::Failed) => return,
-            _ if self.access == Access::Guest => return,
-            BrowserEvent::Finished { success: true } => {
-                if self.access == Access::Checking && !matches!(self.connection, Connection::Ready)
-                {
-                    self.access_started = std::time::Instant::now();
-                }
-                self.connection = Connection::Ready;
-                self.sample_pending = false;
-                if self.access != Access::Login
-                    && self
-                        .browser
-                        .as_ref()
-                        .is_some_and(MusicBrowser::on_identity_page)
-                {
-                    if self.access == Access::Checking {
-                        self.access = Access::Guest;
-                        self.layout_catalog(window, cx);
-                        cx.notify();
-                    } else {
-                        self.receive_session(Some(Playback::default()), window, cx);
-                    }
-                    return;
-                }
-                if self.access == Access::Login
-                    && self
-                        .browser
-                        .as_ref()
-                        .is_some_and(MusicBrowser::returned_from_login)
-                {
-                    self.access_action(AccessAction::Check, window, cx);
-                    return;
-                }
-                self.layout_catalog(window, cx);
-                self.sample_playback();
-            }
-            BrowserEvent::Finished { success: false } => {
-                self.fail("Проверь подключение и попробуй ещё раз.", cx);
-            }
-            BrowserEvent::HistoryChanged => {
-                if self.access == Access::Login
-                    && matches!(self.connection, Connection::Ready)
-                    && self
-                        .browser
-                        .as_ref()
-                        .is_some_and(MusicBrowser::returned_from_login)
-                {
-                    self.access_action(AccessAction::Check, window, cx);
-                    return;
-                }
-                self.can_go_back = self
-                    .browser
-                    .as_ref()
-                    .is_some_and(|browser| browser.view.can_go_back().unwrap_or(false));
-            }
-            BrowserEvent::Playback(snapshot) => {
-                self.sample_pending = false;
-                self.receive_session(snapshot, window, cx);
-                return;
-            }
-            _ if self.access != Access::Active => return,
-            BrowserEvent::Search(serial, result) => {
-                self.receive_search(serial, result, cx);
-                return;
-            }
-            BrowserEvent::Library(serial, saving, result) => {
-                self.receive_catalog(serial, saving, result, cx);
-                return;
-            }
-            BrowserEvent::Row(token, result) => {
-                self.receive_edit(token, result, cx);
-                return;
-            }
-            BrowserEvent::Queue(queue) => {
-                if self.queue.is_some() {
-                    if let Some(list) = &queue {
-                        let index = list
-                            .tracks
-                            .iter()
-                            .position(|track| list.current.as_deref() == Some(track.id.as_str()));
-                        let keep_scroll = matches!(&self.queue, Some(QueuePanel::Open(old))
-                            if old.current == list.current && old.tracks.len() > 3
-                            && index.is_some_and(|i| old.tracks.get(i).is_some_and(|track| Some(&track.id) == list.current.as_ref())));
-                        if !keep_scroll {
-                            self.queue_scroll.scroll_to_item_strict(
-                                index.unwrap_or(0),
-                                gpui::ScrollStrategy::Center,
-                            );
-                        }
-                    }
-                    self.queue = Some(queue.map_or(QueuePanel::Unavailable, QueuePanel::Open));
-                }
-            }
-        }
-        cx.notify();
     }
 
     fn update_playback(&mut self, mut snapshot: Playback, window: &Window, cx: &mut Context<Self>) {
@@ -463,34 +237,9 @@ impl Player {
         {
             self.remove_confirmation = None;
         }
-        let changed_library = self.playback.track.as_ref().is_some_and(|t| {
-            matches!(
-                t.save,
-                SaveState::Saving | SaveState::Removing | SaveState::Restoring
-            )
-        }) && snapshot.track.as_ref().is_some_and(|t| {
-            matches!(
-                t.save,
-                SaveState::Saved
-                    | SaveState::SavedReadonly
-                    | SaveState::Removed
-                    | SaveState::RemovedReadonly
-            )
-        });
         self.playback = snapshot;
         if changed_track {
-            self.queue_pending = None;
             self.queue_failed = false;
-        }
-        if let Some(track) = &self.playback.track
-            && let Some(id) = &track.id
-        {
-            let id = id.clone();
-            let library_id = track.library_id.clone();
-            self.sync_rows(&id, library_id.as_deref(), track.save);
-        }
-        if changed_library {
-            self.catalog_changed(cx);
         }
         if (changed_track || changed_order) && self.queue.is_some() {
             self.refresh_queue();
@@ -499,15 +248,18 @@ impl Player {
     }
 
     fn refresh_queue(&mut self) {
-        let requested = self
-            .browser
-            .as_ref()
-            .is_some_and(|browser| browser.read_queue(true).is_ok());
-        self.queue = Some(if requested {
-            QueuePanel::Loading
-        } else {
-            QueuePanel::Unavailable
-        });
+        if let Some(native) = &self.native {
+            let queue = native.deck.queue();
+            if let Some(index) = queue
+                .tracks
+                .iter()
+                .position(|row| Some(&row.id) == queue.current.as_ref())
+            {
+                self.queue_scroll
+                    .scroll_to_item_strict(index, gpui::ScrollStrategy::Center);
+            }
+            self.queue = Some(queue);
+        }
     }
 
     fn confirming_removal(&self, track: &Track, slot: LibrarySlot) -> bool {
@@ -516,62 +268,21 @@ impl Player {
             .is_some_and(|(id, origin)| *origin == slot && track.id.as_ref() == Some(id))
     }
 
-    fn change_library(&mut self, action: LibraryAction) {
-        let (Some(browser), Some(track)) = (&self.browser, &mut self.playback.track) else {
+    fn change_library(&mut self, action: LibraryAction, cx: &mut Context<Self>) {
+        let Some(track) = &mut self.playback.track else {
             return;
         };
         if let Some(id) = track.id.as_deref()
-            && let Some((pending, failed)) = action.transition(track.save)
+            && action.transition(track.save).is_some()
             && (action != LibraryAction::Remove
                 || self
                     .remove_confirmation
                     .take()
                     .is_some_and(|(confirmed, _)| confirmed == id))
         {
-            track.save = if browser.change_library(action, id).is_ok() {
-                pending
-            } else {
-                failed
-            };
+            let id = id.to_owned();
+            self.edit_current(id, action, cx);
         }
-    }
-
-    fn layout_catalog(&mut self, window: &Window, cx: &mut Context<Self>) {
-        if let Some(browser) = &self.browser {
-            let visible = matches!(
-                self.access,
-                Access::Checking | Access::Login | Access::Active
-            ) && matches!(self.connection, Connection::Ready);
-            if let Err(error) = browser
-                .view
-                .set_bounds(self.browser_bounds(window))
-                .and_then(|_| browser.view.set_visible(visible))
-            {
-                self.fail(format!("Не удалось разместить медиатеку. {error}"), cx);
-                return;
-            }
-            let content_width = f64::from(f32::from(window.viewport_size().width) - SIDEBAR);
-            let zoom = if self.access == Access::Login {
-                (f64::from(f32::from(window.viewport_size().height) - 104.) / 580.).clamp(0.78, 1.)
-            } else {
-                (content_width / 1136.).clamp(0.72, 1.)
-            };
-            let _ = browser.view.zoom(zoom);
-        }
-    }
-
-    fn fail(&mut self, message: impl Into<SharedString>, cx: &mut Context<Self>) {
-        if let Some(browser) = &self.browser {
-            let _ = browser.view.set_visible(false);
-        }
-        self.connection = Connection::Failed(message.into());
-        self.playback = Playback::default();
-        self.sample_pending = false;
-        self.cover = None;
-        self.cover_task = None;
-        self.remove_confirmation = None;
-        self.queue = None;
-        cx.notify();
     }
 
     fn act(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
@@ -587,14 +298,15 @@ impl Player {
                     self.settings.logout = Logout::Idle;
                 }
                 self.edits.cancel();
-                self.search.leave_links(self.browser.as_ref());
-                let from_vk = self.page == Page::Vk;
+                self.search.leave_links();
                 self.page = page;
                 self.remove_confirmation = None;
                 self.queue = None;
-                self.layout_catalog(window, cx);
                 if page == Page::Library {
-                    self.open_catalog(from_vk, cx);
+                    self.open_catalog(cx);
+                }
+                if page == Page::Search {
+                    self.request_search(cx);
                 }
                 if page == Page::Search && !self.search.in_collection() {
                     window.focus(&self.search.input.read(cx).focus.clone(), cx);
@@ -607,7 +319,15 @@ impl Player {
             Action::SearchPage(page) => self.search_page(page, cx),
             Action::SearchBack => self.search_back(window, cx),
             Action::ArtistAlbums(albums) => self.artist_albums(albums, cx),
-            Action::PlaySearch => self.play_result(self.search.serial, 0, cx),
+            Action::PlaySearch => {
+                let index = self
+                    .search
+                    .tracks
+                    .iter()
+                    .position(|row| !row.missing_stream())
+                    .unwrap_or(0);
+                self.play_result(self.search.serial, index, cx);
+            }
             Action::Catalog(action) => self.catalog_action(action, window, cx),
             Action::ClearSearch => {
                 self.search
@@ -619,7 +339,6 @@ impl Player {
             Action::ToggleQueue => {
                 self.remove_confirmation = None;
                 self.queue_failed = false;
-                self.queue_pending = None;
                 if self.queue.is_some() {
                     self.queue = None;
                 } else {
@@ -637,16 +356,9 @@ impl Player {
                 window.focus(&self.focus, cx);
             }
             Action::CancelRemove => self.remove_confirmation = None,
-            Action::Library(action) => self.change_library(action),
-            Action::External => cx.open_url(MUSIC_URL),
-            Action::Back | Action::Reload => self.navigate(action, window, cx),
+            Action::Library(action) => self.change_library(action, cx),
             Action::Preference(change) => self.change_preference(change, window, cx),
-            Action::Playback(control) => {
-                self.send_control(control);
-                if matches!(control, Control::Shuffle | Control::Repeat) {
-                    self.sample_playback();
-                }
-            }
+            Action::Playback(control) => self.send_control(control),
             Action::Mute => {
                 let level = if self.playback.volume.unwrap_or(0.0) > 0.0 {
                     0.0
@@ -659,31 +371,9 @@ impl Player {
         cx.notify();
     }
 
-    fn navigate(&mut self, action: Action, window: &Window, cx: &mut Context<Self>) {
-        if self.settings.logout == Logout::Failed {
-            self.page = Page::Settings;
-            return;
-        }
-        let Some(browser) = &self.browser else {
-            self.connection = Connection::Loading;
-            cx.defer_in(window, Player::connect);
-            return;
-        };
-        let result = if matches!(action, Action::Back) {
-            browser.view.go_back()
-        } else {
-            browser.view.reload()
-        };
-        if let Err(error) = result {
-            self.fail(format!("Не удалось открыть VK Музыку. {error}"), cx);
-        } else if matches!(self.connection, Connection::Failed(_)) {
-            self.connection = Connection::Loading;
-        }
-    }
-
-    fn send_control(&self, control: Control) {
-        if let Some(browser) = &self.browser {
-            let _ = browser.control(control);
+    fn send_control(&mut self, control: Control) {
+        if let Some(native) = &mut self.native {
+            native.deck.control(control);
         }
     }
 
@@ -726,7 +416,7 @@ impl Player {
                                     .line_height(px(17.))
                                     .text_color(rgb(colors.muted))
                                     .whitespace_nowrap()
-                                    .child(TITLE),
+                                    .child("VK API"),
                             ),
                     ),
             )
@@ -745,7 +435,7 @@ impl Player {
                     "search",
                     "   Поиск",
                     Action::Show(Page::Search),
-                    self.page == Page::Search && !self.search.from_library(),
+                    self.page == Page::Search && !self.search.comes_from_library(),
                     cx,
                 )
                 .w_full()
@@ -756,8 +446,8 @@ impl Player {
                     "library",
                     "▤   Медиатека",
                     Action::Show(Page::Library),
-                    matches!(self.page, Page::Library | Page::Vk)
-                        || (self.page == Page::Search && self.search.from_library()),
+                    self.page == Page::Library
+                        || (self.page == Page::Search && self.search.comes_from_library()),
                     cx,
                 )
                 .w_full()
@@ -781,10 +471,9 @@ impl Player {
         let title = match self.page {
             Page::NowPlaying => "Сейчас играет",
             Page::Search if self.search.on_artist() => "Исполнитель",
-            Page::Search if self.search.from_library() => "Медиатека",
+            Page::Search if self.search.comes_from_library() => "Медиатека",
             Page::Search => "Поиск",
             Page::Library => "Медиатека",
-            Page::Vk => "VK Музыка",
             Page::Settings => "Настройки",
         };
         div()
@@ -827,35 +516,6 @@ impl Player {
                     false,
                     cx,
                 ))
-                .child(button(
-                    "vk-tools",
-                    "Открыть VK",
-                    Action::Show(Page::Vk),
-                    false,
-                    cx,
-                ))
-            })
-            .when(self.page == Page::Vk, |row| {
-                row.child(button(
-                    "return-library",
-                    "← Медиатека",
-                    Action::Show(Page::Library),
-                    true,
-                    cx,
-                ))
-                .when(self.can_go_back, |row| {
-                    row.child(button("back", "← Назад", Action::Back, false, cx))
-                })
-                .when(self.browser.is_some(), |row| {
-                    row.child(button("reload", "Обновить", Action::Reload, false, cx))
-                })
-                .child(button(
-                    "external",
-                    "В браузере ↗",
-                    Action::External,
-                    false,
-                    cx,
-                ))
             })
     }
 
@@ -872,34 +532,6 @@ impl Player {
             .justify_center()
             .px(px(27.))
             .overflow_hidden();
-        if self.page == Page::Vk && matches!(self.connection, Connection::Ready) {
-            return base;
-        }
-        if let Connection::Failed(message) = &self.connection {
-            return base.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .items_start()
-                    .gap(px(16.))
-                    .max_w(px(450.))
-                    .child(
-                        div()
-                            .text_size(px(31.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("VK Музыка не загрузилась"),
-                    )
-                    .child(div().text_color(rgb(colors.muted)).child(message.clone()))
-                    .child(button("retry", "Повторить", Action::Reload, true, cx)),
-            );
-        }
-        if self.page == Page::Vk {
-            return base.child(
-                div()
-                    .text_color(rgb(colors.muted))
-                    .child("Загружаем медиатеку…"),
-            );
-        }
         if self.page == Page::Library {
             return self.catalog_content(window, cx);
         }
@@ -1050,12 +682,11 @@ impl Player {
             SaveState::SavedReadonly => {
                 column.child(hint("✓  В моей музыке · удаление недоступно"))
             }
-            SaveState::RemovedReadonly => column.child(hint("Трек удалён из моей музыки")),
             SaveState::Unavailable => column.child(hint("Добавление трека недоступно")),
         }
     }
 
-    fn queue_content(&self, panel: &QueuePanel, cx: &Context<Self>) -> Div {
+    fn queue_content(&self, queue: &Queue, cx: &Context<Self>) -> Div {
         let colors = crate::theme::palette(cx);
         let body = div()
             .flex()
@@ -1065,19 +696,6 @@ impl Player {
             .px(px(27.))
             .pb(px(17.));
         let heading = div().text_size(px(30.)).font_weight(FontWeight::BOLD);
-        let QueuePanel::Open(queue) = panel else {
-            let message = if matches!(panel, QueuePanel::Loading) {
-                "Загружаем очередь…"
-            } else {
-                "Не удалось получить очередь VK."
-            };
-            return body.child(heading.child("Текущий плейлист")).child(
-                div()
-                    .mt(px(13.))
-                    .text_color(rgb(colors.muted))
-                    .child(message),
-            );
-        };
         let title: SharedString = if queue.title.is_empty() {
             "Текущий плейлист".into()
         } else {
@@ -1090,8 +708,6 @@ impl Player {
             .position(|track| Some(&track.id) == queue.current.as_ref());
         let mut detail = if count == 0 {
             "VK пока не передал треки из очереди.".into()
-        } else if queue.loading {
-            format!("Загружаем треки…  ·  Получено {count}")
         } else if queue.partial {
             format!("Доступная часть плейлиста  ·  Треков: {count}")
         } else if let Some(index) = position {
@@ -1099,9 +715,7 @@ impl Player {
         } else {
             format!("Треков: {count}")
         };
-        if queue.playlist_order {
-            detail.push_str("  ·  Перемешивание включено, показан порядок плейлиста");
-        } else if queue.shuffled {
+        if queue.shuffled {
             detail.push_str("  ·  Включено перемешивание");
         }
         if self.queue_failed {
@@ -1121,7 +735,7 @@ impl Player {
                         "queue-tracks",
                         queue.tracks.len(),
                         cx.processor(move |player, range: std::ops::Range<usize>, _, cx| {
-                            let Some(QueuePanel::Open(queue)) = &player.queue else {
+                            let Some(queue) = &player.queue else {
                                 return Vec::new();
                             };
                             range
@@ -1130,10 +744,6 @@ impl Player {
                                         let current =
                                             queue.current.as_deref() == Some(track.id.as_str());
                                         let id = track.id.clone();
-                                        let waiting = player
-                                            .queue_pending
-                                            .as_ref()
-                                            .is_some_and(|(key, _)| key == &id);
                                         let expected = queue.current.clone();
                                         div()
                                             .id(("queue-item", index))
@@ -1155,15 +765,9 @@ impl Player {
                                                 player.queue_failed = false;
                                                 if id == active {
                                                     player.send_control(Control::Toggle);
-                                                } else if player.browser.as_ref().is_some_and(|b| {
-                                                    b.play_queue(index, &id, active).is_ok()
-                                                }) {
-                                                    player.queue_pending = Some((
-                                                        id.clone(),
-                                                        std::time::Instant::now(),
-                                                    ));
-                                                } else {
-                                                    player.queue_failed = true;
+                                                } else if let Some(native) = &mut player.native {
+                                                    player.queue_failed =
+                                                        !native.deck.select(index, &id);
                                                 }
                                                 cx.notify();
                                             }))
@@ -1184,9 +788,7 @@ impl Player {
                                                     } else {
                                                         colors.muted
                                                     }))
-                                                    .child(if waiting {
-                                                        "…".into()
-                                                    } else if current {
+                                                    .child(if current {
                                                         "♪".into()
                                                     } else {
                                                         (index + 1).to_string()
@@ -1368,6 +970,18 @@ impl Render for Player {
                     .flex()
                     .flex_col()
                     .child(self.header(cx))
+                    .when_some(
+                        self.native.as_ref().and_then(|n| n.error.or(n.deck.error)),
+                        |body, message| {
+                            body.child(
+                                div()
+                                    .px(px(26.))
+                                    .pb(px(6.))
+                                    .text_color(rgb(colors.danger))
+                                    .child(message),
+                            )
+                        },
+                    )
                     .child(self.main_content(window, cx))
                     .child(self.transport(cx)),
             )
@@ -1486,21 +1100,6 @@ fn button_face(
 fn clock(seconds: f64) -> String {
     let seconds = seconds as u64;
     format!("{}:{:02}", seconds / 60, seconds % 60)
-}
-
-fn web_bounds(window: &Window, page: Page) -> Rect {
-    let viewport = window.viewport_size();
-    let width = f32::from(viewport.width);
-    // Keep playback active with the catalog outside the parent window's client area.
-    let x = if page == Page::Vk { SIDEBAR } else { width };
-    Rect {
-        position: LogicalPosition::new(x, HEADER).into(),
-        size: LogicalSize::new(
-            (width - SIDEBAR).max(0.),
-            (f32::from(viewport.height) - HEADER - TRANSPORT).max(0.),
-        )
-        .into(),
-    }
 }
 
 #[cfg(test)]

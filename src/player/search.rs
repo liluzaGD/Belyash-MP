@@ -4,7 +4,6 @@ use crate::{
     search_input::SearchInput,
 };
 use gpui::{Entity, UniformListScrollHandle};
-use std::time::Instant;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(super) enum SearchKind {
@@ -48,7 +47,6 @@ struct ParentResults {
     destination: Destination,
     page: Page,
     state: SearchState,
-    started: Option<Instant>,
     partial: bool,
     rows: Vec<SearchTrack>,
     scroll: UniformListScrollHandle,
@@ -88,12 +86,14 @@ pub(super) struct Search {
     pub(super) tracks: Vec<SearchTrack>,
     state: SearchState,
     scroll: UniformListScrollHandle,
-    started: Option<Instant>,
-    pending_play: Option<(usize, Instant)>,
-    play_failed: bool,
+    requested: bool,
 }
 
 impl Search {
+    pub(super) fn header(&self) -> Option<&SearchTrack> {
+        self.parents.last().map(ParentResults::item)
+    }
+
     pub(super) fn new(cx: &mut Context<Player>) -> Self {
         let input = cx.new(SearchInput::new);
         cx.observe(&input, |player, input, cx| {
@@ -122,9 +122,7 @@ impl Search {
             tracks: Vec::new(),
             state: SearchState::Idle,
             scroll: Default::default(),
-            started: None,
-            pending_play: None,
-            play_failed: false,
+            requested: false,
         }
     }
 
@@ -143,9 +141,7 @@ impl Search {
         self.query.clear();
         self.tracks.clear();
         self.state = SearchState::Idle;
-        self.started = None;
-        self.pending_play = None;
-        self.play_failed = false;
+        self.requested = false;
         self.scroll = Default::default();
     }
 
@@ -162,7 +158,7 @@ impl Search {
         self.parents.last().is_some_and(|p| p.item().is_artist)
     }
 
-    pub(super) fn from_library(&self) -> bool {
+    pub(super) fn comes_from_library(&self) -> bool {
         self.parents.iter().any(|p| p.page == Page::Library)
     }
 
@@ -172,7 +168,6 @@ impl Search {
             page,
             serial: self.serial,
             state: self.state,
-            started: self.started.take(),
             partial: std::mem::take(&mut self.partial),
             rows: std::mem::take(&mut self.tracks),
             scroll: std::mem::take(&mut self.scroll),
@@ -185,20 +180,18 @@ impl Search {
         });
         self.new_serial();
         self.state = SearchState::Loading;
-        self.pending_play = None;
-        self.play_failed = false;
+        self.requested = false;
     }
 
-    fn pop(&mut self, browser: Option<&MusicBrowser>) -> Option<Page> {
+    fn pop(&mut self) -> Option<Page> {
         let parent = self.parents.pop()?;
-        if let Some(browser) = browser {
-            browser.close_detail(self.serial);
-        }
         self.tracks = parent.rows;
         self.scroll = parent.scroll;
         self.serial = parent.serial;
         self.state = parent.state;
-        self.started = parent.started;
+        // An HTTP response can arrive while a different detail page is open.
+        // Restart the pending query on return if the result was discarded.
+        self.requested = false;
         self.partial = parent.partial;
         self.alternate = parent.alternate;
         self.alternate_scroll = parent.alternate_scroll;
@@ -206,19 +199,17 @@ impl Search {
         self.artist_songs_failed = parent.artist_songs_failed;
         self.focus_row = parent.focus_row;
         self.missing = parent.missing;
-        self.pending_play = None;
-        self.play_failed = false;
         Some(parent.page)
     }
 
-    pub(super) fn leave_links(&mut self, browser: Option<&MusicBrowser>) {
+    pub(super) fn leave_links(&mut self) {
         if let Some(depth) = self
             .parents
             .iter()
             .position(|p| matches!(p.destination, Destination::Link { .. }))
         {
             while self.parents.len() > depth {
-                self.pop(browser);
+                self.pop();
             }
         }
     }
@@ -276,8 +267,7 @@ impl Player {
     }
 
     pub(super) fn search_page(&mut self, page: u32, cx: &mut Context<Self>) {
-        if self.search.in_collection() || !self.search.collections() || self.search.query.is_empty()
-        {
+        if self.search.in_collection() || self.search.query.is_empty() {
             return;
         }
         self.edits.cancel();
@@ -286,7 +276,7 @@ impl Player {
         self.search.query = query;
         self.search.page = page;
         self.search.state = SearchState::Loading;
-        self.poll_search(cx);
+        self.request_search(cx);
         cx.notify();
     }
 
@@ -302,15 +292,13 @@ impl Player {
         search.artist_albums = albums;
         std::mem::swap(&mut search.tracks, &mut search.alternate);
         std::mem::swap(&mut search.scroll, &mut search.alternate_scroll);
-        search.pending_play = None;
-        search.play_failed = false;
         cx.notify();
     }
 
     pub(super) fn search_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.edits.cancel();
         let search = &mut self.search;
-        let Some(page) = search.pop(self.browser.as_ref()) else {
+        let Some(page) = search.pop() else {
             return;
         };
         self.page = page;
@@ -320,9 +308,10 @@ impl Player {
             window.focus(&search.input.read(cx).focus.clone(), cx);
         }
         if page == Page::Library {
-            self.open_catalog(false, cx);
+            self.open_catalog(cx);
+        } else if page == Page::Search {
+            self.request_search(cx);
         }
-        self.layout_catalog(window, cx);
         cx.notify();
     }
 
@@ -368,9 +357,14 @@ impl Player {
         }
         self.edits.cancel();
         self.remove_confirmation = None;
-        let mut header = SearchTrack::default();
-        header.is_artist = artist_id.is_some();
-        header.track.title = name.to_owned();
+        let header = SearchTrack {
+            is_artist: artist_id.is_some(),
+            track: crate::playback::QueueTrack {
+                title: name.to_owned(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
         self.search.push(
             Destination::Link {
                 track_id: id.to_owned(),
@@ -380,9 +374,8 @@ impl Player {
             self.page,
         );
         self.page = Page::Search;
-        self.layout_catalog(window, cx);
         window.focus(&self.focus, cx);
-        self.poll_search(cx);
+        self.request_search(cx);
         cx.notify();
     }
 
@@ -403,7 +396,7 @@ impl Player {
         self.edits.cancel();
         self.search.push(Destination::Row(index), self.page);
         window.focus(&self.focus, cx);
-        self.poll_search(cx);
+        self.request_search(cx);
         cx.notify();
     }
 
@@ -419,61 +412,43 @@ impl Player {
         }
         self.search.query = query;
         self.search.state = SearchState::Loading;
-        self.poll_search(cx);
+        self.request_search(cx);
     }
 
-    pub(super) fn poll_search(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn request_search(&mut self, cx: &mut Context<Self>) {
         let search = &mut self.search;
-        if let Some((index, start)) = search.pending_play {
-            let current = self.playback.track.as_ref().and_then(|t| t.id.as_deref());
-            if search
-                .tracks
-                .get(index)
-                .is_some_and(|t| Some(t.track.id.as_str()) == current)
-            {
-                search.pending_play = None;
-                cx.notify();
-            } else if start.elapsed() > Duration::from_secs(12) {
-                search.pending_play = None;
-                search.play_failed = true;
-                cx.notify();
-            }
-        }
-        if search.state != SearchState::Loading || !matches!(self.connection, Connection::Ready) {
+        if search.state != SearchState::Loading || search.requested {
             return;
         }
-        let Some(browser) = self.browser.as_ref() else {
-            return;
-        };
-        let ok = if let Some(start) = search.started {
-            start.elapsed() < Duration::from_secs(if search.in_collection() { 50 } else { 30 })
-                && browser.read_search(search.serial).is_ok()
-        } else {
-            search.started = Some(Instant::now());
+        if let Some(native) = &self.native {
+            search.requested = true;
+            let serial = search.serial;
+            let current = move |p: &Player| p.search.serial == serial;
+            let finish = move |p: &mut Player, result, cx: &mut Context<Player>| {
+                p.receive_search(serial, result, cx)
+            };
             if let Some(parent) = search.parents.last() {
-                match &parent.destination {
-                    Destination::Row(index) => browser.open_search(
-                        search.serial,
-                        parent.serial,
-                        *index,
-                        &parent.item().track.id,
-                    ),
+                let item = parent.item().clone();
+                let link = match &parent.destination {
                     Destination::Link {
                         track_id,
                         artist_id,
                         ..
-                    } => browser.open_track_link(search.serial, track_id, artist_id.as_deref()),
-                }
-                .is_ok()
+                    } => Some((track_id.clone(), artist_id.clone())),
+                    Destination::Row(_) => None,
+                };
+                native.request(cx, current, move |api| api.detail(item, link), finish);
             } else {
-                browser
-                    .search(search.serial, &search.query, search.kind.key(), search.page)
-                    .is_ok()
+                let query = search.query.clone();
+                let kind = search.kind.key();
+                let page = search.page;
+                native.request(
+                    cx,
+                    current,
+                    move |api| api.search(&query, kind, page),
+                    finish,
+                );
             }
-        };
-        if !ok {
-            search.state = SearchState::Failed;
-            cx.notify();
         }
     }
 
@@ -548,20 +523,18 @@ impl Player {
             return;
         };
         let id = &item.track.id;
-        self.search.play_failed = false;
         if !self.search.in_collection()
             && self.playback.track.as_ref().and_then(|t| t.id.as_ref()) == Some(id)
         {
             self.send_control(Control::Toggle);
-            self.search.pending_play = None;
-        } else if self
-            .browser
-            .as_ref()
-            .is_some_and(|browser| browser.play_result(serial, index, id).is_ok())
-        {
-            self.search.pending_play = Some((index, Instant::now()));
-        } else {
-            self.search.play_failed = true;
+        } else if let Some(native) = &mut self.native {
+            let title =
+                self.search.parents.last().map_or("Результаты поиска", |p| {
+                    p.item().track.title.as_str()
+                });
+            native
+                .deck
+                .start(&self.search.tracks, index, title, self.search.partial);
         }
         cx.notify();
     }
@@ -895,11 +868,6 @@ impl Player {
                     "Ничего не найдено",
                     "Проверь написание или попробуй другой запрос.",
                 ),
-                SearchState::Login => (
-                    "\u{e77b}",
-                    "Войди в VK",
-                    "Для поиска музыки нужно войти в аккаунт VK.",
-                ),
                 SearchState::Failed if search.missing => (
                     "\u{e8d6}",
                     if search.on_artist() {
@@ -952,30 +920,10 @@ impl Player {
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(title),
                     )
-                    .child(div().text_color(rgb(colors.muted)).child(subtitle))
-                    .when(search.state == SearchState::Login, |view| {
-                        view.child(
-                            button(
-                                "search-login",
-                                "Войти в VK",
-                                Action::Show(Page::Vk),
-                                true,
-                                cx,
-                            )
-                            .mt(px(8.)),
-                        )
-                    }),
+                    .child(div().text_color(rgb(colors.muted)).child(subtitle)),
             );
         }
-        body.when(search.play_failed, |view| {
-            view.child(
-                div()
-                    .text_color(rgb(colors.danger))
-                    .pb(px(10.))
-                    .child("VK не запустил трек. Попробуй другую запись или повтори поиск."),
-            )
-        })
-        .child(
+        body.child(
             gpui::uniform_list(
                 "found-tracks",
                 count,
@@ -1020,11 +968,8 @@ impl Player {
         let t = &row.track;
         let current =
             !collection && self.playback.track.as_ref().and_then(|t| t.id.as_ref()) == Some(&t.id);
-        let pending = self.search.pending_play.is_some_and(|(i, _)| i == index);
         let icon = if collection {
             "\u{e76c}"
-        } else if pending {
-            "\u{e895}"
         } else if current && self.playback.playing {
             "\u{e769}"
         } else {
@@ -1061,7 +1006,11 @@ pub(super) fn request_art(
     cx: &Context<Player>,
     locate: impl FnOnce(&mut Player) -> Option<&mut SearchTrack> + 'static,
 ) {
-    let Some(url) = row.cover.take().as_deref().and_then(cover_url) else {
+    // Keep the cover URL for a native queue even after the thumbnail has been requested.
+    if std::mem::replace(&mut row.art_requested, true) {
+        return;
+    }
+    let Some(url) = row.cover.as_deref().and_then(cover_url) else {
         return;
     };
     let task = cx.background_spawn(async move { load_cover(url) });
@@ -1152,164 +1101,12 @@ pub(super) fn track_line(
             div()
                 .text_color(rgb(colors.muted))
                 .text_size(px(13.))
-                .child(if t.duration > 0. {
+                .child(if row.missing_stream() {
+                    "Нет потока".to_owned()
+                } else if t.duration > 0. {
                     clock(t.duration)
                 } else {
                     String::new()
                 }),
         )
-}
-
-#[cfg(test)]
-#[test]
-#[ignore = "opens a GPUI window and needs a signed-in VK WebView2 profile"]
-fn live_search() {
-    use gpui::EntityInputHandler;
-    let found = Rc::new(Cell::new(false));
-    let passed = found.clone();
-    gpui_platform::application()
-        .with_quit_mode(QuitMode::LastWindowClosed)
-        .run(move |cx| {
-            let opening = cx.open_window(
-                WindowOptions {
-                    focus: false,
-                    window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
-                        None,
-                        size(px(1160.), px(770.)),
-                        cx,
-                    ))),
-                    titlebar: Some(TitlebarOptions {
-                        title: Some("Проверка поиска".into()),
-                        ..Default::default()
-                    }),
-                    ..Default::default()
-                },
-                |window, cx| cx.new(|cx| Player::new(window, cx)),
-            );
-            let timer = cx.background_executor().clone();
-            cx.spawn(async move |cx| {
-                let handle = opening.await.unwrap();
-                if !access::wait_for_access(&handle,cx,Access::Active).await {
-                    let _=handle.update(cx,|_,w,_|w.remove_window());
-                    return;
-                }
-                handle
-                    .update(cx, |player, window, cx| {
-                        player.act(Action::Show(Page::Search), window, cx);
-                        player.search.input.update(cx, |input, cx| {
-                            input.replace_text_in_range(None, "Кино Группа крови", window, cx);
-                        });
-                        player.act(Action::Find, window, cx);
-                    })
-                    .unwrap();
-                for _ in 0..60 {
-                    timer.timer(Duration::from_millis(500)).await;
-                    let finished = handle
-                        .update(cx, |player, _, _| {
-                            !matches!(player.search.state, SearchState::Loading)
-                                || matches!(player.connection, Connection::Failed(_))
-                        })
-                        .unwrap_or(true);
-                    if finished {
-                        break;
-                    }
-                }
-                // Let the virtual list paint and populate the first visible covers.
-                timer.timer(Duration::from_secs(3)).await;
-                passed.set(
-                    handle
-                        .update(cx, |player, window, cx| {
-                            let tracks = &player.search.tracks;
-                            eprintln!(
-                                "Search: {} tracks, {} loaded covers, signed out: {}, failed: {}",
-                                tracks.len(),
-                                tracks.iter().filter(|t| t.image.is_some()).count(),
-                                player.search.state == SearchState::Login,
-                                player.search.state == SearchState::Failed
-                            );
-                            let relevant = tracks
-                                .iter()
-                                .any(|t| t.track.title.to_lowercase().contains("группа крови"));
-                            player.act(Action::Show(Page::NowPlaying), window, cx);
-                            player.act(Action::Show(Page::Search), window, cx);
-                            relevant
-                                && player.search.state == SearchState::Ready
-                                && !player.search.tracks.is_empty()
-                        })
-                        .unwrap_or(false),
-                );
-                let link = handle.update(cx,|p,_,_|p.search.tracks.iter()
-                    .find(|row|!row.track.credits.is_empty()).map(|row|row.track.clone())).unwrap();
-                if let Some(track) = link {
-                    for artist in [false,true] {
-                        let credit = &track.credits[0];
-                        handle.update(cx,|p,w,cx| {
-                            p.open_track_link(&track.id,artist.then_some(credit.id.as_str()),
-                                if artist { &credit.name } else { &track.title },w,cx);
-                        }).unwrap();
-                        for _ in 0..105 {
-                            timer.timer(Duration::from_millis(500)).await;
-                            if handle.update(cx,|p,_,_|p.search.state != SearchState::Loading).unwrap_or(true){break;}
-                        }
-                        let ok = handle.update(cx,|p,w,cx| {
-                            let s = &p.search;
-                            let ready = s.state == SearchState::Ready && s.on_artist() == artist;
-                            eprintln!("Track link artist={artist} ready={ready} songs={} focused={:?}",s.tracks.len(),s.focus_row);
-                            let matched = if artist {
-                                s.parents.last().is_some_and(|p|p.item().track.id == format!("artist:{}",credit.id))
-                            } else {s.focus_row.is_some()};
-                            p.search_back(w,cx);
-                            matched && ready && !p.search.in_collection() && p.search.tracks.iter().any(|r|r.track.id == track.id)
-                        }).unwrap_or(false);
-                        if !ok {passed.set(false);}
-                    }
-                } else {passed.set(false);}
-                for kind in [SearchKind::Artists, SearchKind::Albums, SearchKind::Playlists] {
-                    handle.update(cx, |p,w,cx| {
-                        p.search.input.update(cx, |input,cx| {
-                            let len = input.text.encode_utf16().count();
-                            input.replace_text_in_range(Some(0..len), "Noize MC", w, cx);
-                        });
-                        p.act(Action::SearchKind(kind),w,cx);
-                    }).unwrap();
-                    for detail in [false,true] {
-                        for _ in 0..106 {
-                            timer.timer(Duration::from_millis(500)).await;
-                            if handle.update(cx,|p,_,_|p.search.state != SearchState::Loading).unwrap_or(true){break;}
-                        }
-                        let ok = handle.update(cx, |p,w,cx| {
-                            let s = &p.search;
-                            let rows = s.tracks.len();
-                            let available = s.tracks.iter().filter(|r| r.followable).count();
-                            eprintln!("{kind:?} detail={detail} rows={rows} followable={available} more={} partial={}",s.more,s.partial);
-                            if s.state != SearchState::Ready || s.in_collection()!=detail || rows==0 {return false;}
-                            if !detail {
-                                if kind == SearchKind::Artists {
-                                    if !s.tracks[0].is_artist {return false;}
-                                } else if available == 0 {return false;}
-                                p.select_result(s.serial,0,w,cx);
-                                true
-                            } else {
-                                let title = s.parents.last().unwrap().rows[0].track.title.clone();
-                                let songs = s.tracks.iter().all(|r| r.save.is_some());
-                                if kind == SearchKind::Artists {
-                                    let artist = &s.parents[0].rows[0];
-                                    eprintln!("releases={} subscription_available={}",s.alternate.len(),artist.followable || artist.followed);
-                                    if !s.on_artist() || s.alternate.is_empty() || !(artist.followable || artist.followed) {return false;}
-                                    p.act(Action::ArtistAlbums(true),w,cx);
-                                    if !p.search.tracks.iter().all(|r|r.is_album) {return false;}
-                                    p.act(Action::ArtistAlbums(false),w,cx);
-                                }
-                                p.act(Action::SearchBack,w,cx);
-                                songs && p.search.tracks[0].track.title == title && p.search.query == "Noize MC"
-                            }
-                        }).unwrap_or(false);
-                        if !ok {passed.set(false);break;}
-                    }
-                }
-                let _ = handle.update(cx, |_, window, _| window.remove_window());
-            })
-            .detach();
-        });
-    assert!(found.get(), "Search or collection did not load");
 }

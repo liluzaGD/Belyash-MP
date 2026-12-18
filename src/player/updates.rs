@@ -125,7 +125,7 @@ impl Player {
             }
             UpdateAction::Later => state.deferred = state.available().map(|(v, _, _)| v.to_owned()),
             UpdateAction::Check => self.check_for_updates(true, cx),
-            _ if state.fixed || self.page != Page::Settings || state.checking => return,
+            _ if state.fixed || self.page != Page::Settings || state.checking => (),
             UpdateAction::Edit => {
                 state.field_error = None;
                 state.editing = true;

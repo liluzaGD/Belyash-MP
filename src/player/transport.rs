@@ -39,7 +39,6 @@ fn library_shortcut(state: SaveState) -> (&'static str, &'static str, Option<Act
         Removing => ("…", "Удаляем…", None),
         Restoring => ("…", "Восстанавливаем…", None),
         SavedReadonly => ("✓", "В моей музыке · удаление недоступно", None),
-        RemovedReadonly => ("−", "Трек удалён из моей музыки", None),
         Unavailable => ("+", "Добавление недоступно", None),
     }
 }
@@ -69,14 +68,7 @@ fn transport_buttons_use_the_current_library_state() {
         library_shortcut(Removed).2,
         Some(Action::Library(LibraryAction::Restore))
     ));
-    for state in [
-        Saving,
-        Removing,
-        Restoring,
-        SavedReadonly,
-        RemovedReadonly,
-        Unavailable,
-    ] {
+    for state in [Saving, Removing, Restoring, SavedReadonly, Unavailable] {
         assert!(library_shortcut(state).2.is_none());
     }
     assert_ne!(
@@ -338,7 +330,7 @@ impl Player {
                             "seek",
                             playback.position / playback.duration.max(0.001),
                             playback.can_seek,
-                            |value| Control::Seek(value),
+                            Control::Seek,
                             cx,
                         )
                         .flex_1(),
@@ -432,7 +424,7 @@ impl Player {
                                     "volume",
                                     volume,
                                     playback.volume.is_some(),
-                                    |value| Control::Volume(value),
+                                    Control::Volume,
                                     cx,
                                 )
                                 .w(px(66.)),

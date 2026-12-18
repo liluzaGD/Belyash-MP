@@ -3,119 +3,6 @@ use super::*;
 use crate::playback::{SearchResponse, SearchState, SearchTrack};
 use crate::search_input::SearchInput;
 use gpui::{Entity, UniformListScrollHandle};
-use std::time::Instant;
-
-#[cfg(test)]
-#[test]
-#[ignore = "read-only test using the signed-in VK WebView2 profile"]
-fn live_library() {
-    use Section::*;
-    let success = Rc::new(Cell::new(false));
-    let passed = success.clone();
-    gpui_platform::application()
-        .with_quit_mode(QuitMode::LastWindowClosed)
-        .run(move |cx| {
-            let opening = cx.open_window(
-                WindowOptions {
-                    focus: false,
-                    window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
-                        None,
-                        size(px(820.), px(550.)),
-                        cx,
-                    ))),
-                    titlebar: Some(TitlebarOptions {
-                        title: Some("Проверка медиатеки".into()),
-                        ..Default::default()
-                    }),
-                    ..Default::default()
-                },
-                |window, cx| cx.new(|cx| Player::new(window, cx)),
-            );
-            let timer = cx.background_executor().clone();
-            cx.spawn(async move |cx| {
-                let handle = opening.await.unwrap();
-                if !access::wait_for_access(&handle,cx,Access::Active).await {
-                    let _=handle.update(cx,|_,w,_|w.remove_window());
-                    return;
-                }
-                let mut ok = true;
-                for section in [
-                    Mine, Artists, Lists, Album, Albums, Album, AlbumMine, Create, General, Explore,
-                ] {
-                    let loaded = handle
-                        .update(cx, |p, w, cx| {
-                            if section == Mine {
-                                p.act(Action::Show(Page::Library), w, cx);
-                            } else if section == AlbumMine && !p.catalog.album.my_tracks {
-                                return false;
-                            } else if section == Album {
-                                if p.catalog.tracks.is_empty() {
-                                    return false;
-                                }
-                                let index = std::env::var("VK_TEST_ALBUM").ok()
-                                    .filter(|_| p.catalog.section == Albums)
-                                    .and_then(|title| p.catalog.tracks.iter().position(|row| row.track.title == title))
-                                    .unwrap_or(0);
-                                p.choose_song(p.catalog.serial, index, w, cx);
-                            } else {
-                                p.catalog_action(CatalogAction::Show(section), w, cx);
-                            }
-                            true
-                        })
-                        .unwrap();
-                    if !loaded {
-                        continue;
-                    }
-                    for _ in 0..110 {
-                        timer.timer(Duration::from_millis(500)).await;
-                        if handle
-                            .update(cx, |p, _, _| {
-                                p.catalog.state != SearchState::Loading
-                                    || matches!(p.connection, Connection::Failed(_))
-                            })
-                            .unwrap_or(true)
-                        {
-                            break;
-                        }
-                    }
-                    ok &= handle
-                        .update(cx, |p, w, cx| {
-                            let c = &p.catalog;
-                            let ready = c.state == SearchState::Ready && c.section == section;
-                            if section == Artists && c.tracks.iter().any(|r| !r.is_artist || !r.followed || r.save.is_some()) {
-                                return false;
-                            }
-                            if section == Album && c.album.is_album {
-                                eprintln!("Album followable={} linked={}", c.album.followable,
-                                    c.tracks.iter().filter(|row| row.library_id.is_some()).count());
-                                if let Ok(title) = std::env::var("VK_TEST_SAVED_TRACK") {
-                                    return ready && c.tracks.iter().any(|row| row.track.title == title &&
-                                        row.library_id.is_some() && row.save == Some(SaveState::Saved));
-                                }
-                            }
-                            eprintln!(
-                                "{section:?} ready={ready} rows={} editable={} removable={} partial={}",
-                                c.tracks.len(),
-                                c.tracks.iter().filter(|r| r.editable).count(),
-                                c.tracks.iter().filter(|r| r.removable).count(),
-                                c.notice.is_some()
-                            );
-                            if section == Create && !c.tracks.is_empty() {
-                                p.choose_song(c.serial, 0, w, cx);
-                                return ready && p.catalog.selected.len() == 1;
-                            }
-                            ready
-                        })
-                        .unwrap_or(false);
-                }
-                passed.set(ok);
-                let _ = handle.update(cx, |_, w, _| w.remove_window());
-            })
-            .detach();
-        });
-    assert!(success.get(), "A library section did not load");
-}
-
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(super) enum Section {
     Mine,
@@ -123,7 +10,6 @@ pub(super) enum Section {
     Lists,
     Albums,
     Album,
-    AlbumMine,
     Create,
     Add,
     General,
@@ -138,7 +24,6 @@ impl Section {
             Self::Lists => "lists",
             Self::Albums => "albums",
             Self::Album => "album",
-            Self::AlbumMine => "album_mine",
             Self::General => "general",
             Self::Explore => "explore",
         }
@@ -171,9 +56,7 @@ pub(super) struct Catalog {
     section: Section,
     state: SearchState,
     pub(super) serial: u32,
-    started: Option<Instant>,
-    pending: Option<(usize, Instant)>,
-    album: SearchTrack,
+    pub(super) album: SearchTrack,
     pub(super) tracks: Vec<SearchTrack>,
     visible: Vec<usize>,
     scroll: UniformListScrollHandle,
@@ -205,8 +88,6 @@ impl Catalog {
             section: Section::Mine,
             state: SearchState::Idle,
             serial: 0,
-            started: None,
-            pending: None,
             album: SearchTrack::default(),
             tracks: Vec::new(),
             visible: Vec::new(),
@@ -249,7 +130,6 @@ impl Catalog {
     }
 
     fn fail(&mut self) {
-        self.started = None;
         self.state = SearchState::Failed;
         if self.saving {
             self.saving = false;
@@ -332,33 +212,16 @@ impl Player {
         c.scroll = scroll;
     }
 
-    pub(super) fn open_catalog(&mut self, from_vk: bool, cx: &mut Context<Self>) {
+    pub(super) fn open_catalog(&mut self, cx: &mut Context<Self>) {
         let c = &self.catalog;
-        if from_vk
-            || c.dirty
-            || matches!(
-                c.state,
-                SearchState::Idle | SearchState::Login | SearchState::Failed
-            )
-        {
-            let section = if from_vk
-                && matches!(
-                    c.section,
-                    Section::Album | Section::AlbumMine | Section::Add
-                ) {
-                Section::Lists
-            } else {
-                c.section
-            };
-            self.load_catalog(section, cx);
+        if c.dirty || matches!(c.state, SearchState::Idle | SearchState::Failed) {
+            self.load_catalog(c.section, cx);
         }
     }
 
     pub(super) fn catalog_changed(&mut self, cx: &mut Context<Self>) {
-        if matches!(
-            self.catalog.section,
-            Section::Mine | Section::Albums | Section::AlbumMine
-        ) || self.catalog.section.picking()
+        if matches!(self.catalog.section, Section::Mine | Section::Albums)
+            || self.catalog.section.picking()
         {
             if self.page == Page::Library {
                 self.load_catalog(self.catalog.section, cx);
@@ -384,7 +247,6 @@ impl Player {
             && !c.dirty
         {
             c.section = section;
-            c.pending = None;
             c.refilter(cx);
             cx.notify();
             return;
@@ -392,53 +254,24 @@ impl Player {
         c.section = section;
         c.dirty = false;
         c.serial = c.serial.wrapping_add(1);
-        c.started = None;
-        c.pending = None;
         c.notice = None;
         c.tracks.clear();
         c.visible.clear();
         c.state = SearchState::Loading;
-        self.poll_catalog(cx);
+        if let Some(native) = &self.native {
+            let serial = c.serial;
+            let kind = c.section.source();
+            let album = c.album.clone();
+            native.request(
+                cx,
+                move |p| p.catalog.serial == serial,
+                move |api| api.library(kind, &album),
+                move |p, result, cx| {
+                    p.receive_catalog(serial, false, result, cx);
+                },
+            );
+        }
         cx.notify();
-    }
-
-    pub(super) fn poll_catalog(&mut self, cx: &mut Context<Self>) {
-        let c = &mut self.catalog;
-        if let Some((i, start)) = c.pending {
-            let current = self.playback.track.as_ref().and_then(|t| t.id.as_deref());
-            if c.tracks
-                .get(i)
-                .is_some_and(|row| Some(row.track.id.as_str()) == current)
-            {
-                c.pending = None;
-                cx.notify();
-            } else if start.elapsed() > Duration::from_secs(12) {
-                c.pending = None;
-                c.notice = Some("Не удалось запустить трек.");
-                cx.notify();
-            }
-        }
-        if (!c.saving && c.state != SearchState::Loading)
-            || !matches!(self.connection, Connection::Ready)
-        {
-            return;
-        }
-        let Some(browser) = self.browser.as_ref() else {
-            return;
-        };
-        let ok = if let Some(start) = c.started {
-            start.elapsed() < Duration::from_secs(50)
-                && browser.read_library(c.serial, c.saving).is_ok()
-        } else {
-            c.started = Some(Instant::now());
-            browser
-                .library(c.serial, c.section.source(), &c.album.track.id)
-                .is_ok()
-        };
-        if !ok {
-            c.fail();
-            cx.notify();
-        }
     }
 
     pub(super) fn receive_catalog(
@@ -467,7 +300,6 @@ impl Player {
                 });
             }
             Some(data) if !saving => {
-                c.started = None;
                 c.state = data.state;
                 c.tracks = data.tracks;
                 if let Some(album) = data.album {
@@ -541,7 +373,7 @@ impl Player {
                     Clear
                 } else if section == Add {
                     Show(Album)
-                } else if matches!(section, Album | AlbumMine) && self.catalog.album.is_album {
+                } else if section == Album && self.catalog.album.is_album {
                     Show(Albums)
                 } else if section == Albums || matches!(section, Album | Create) {
                     Show(Lists)
@@ -555,33 +387,32 @@ impl Player {
                 if !c.can_save(cx) {
                     return;
                 }
-                let Some(browser) = self.browser.as_ref() else {
-                    return;
-                };
-                let key = if section == Add {
-                    &c.album.track.id
-                } else {
-                    ""
-                };
                 c.saving = true;
-                c.started = Some(Instant::now());
                 c.notice = None;
                 c.filter.update(cx, |f, cx| f.clear(window, cx));
-                if browser
-                    .save_playlist(
-                        c.serial,
-                        key,
-                        &c.name.read(cx).text,
-                        &c.description.read(cx).text,
-                        &c.selected,
-                    )
-                    .is_err()
-                {
-                    c.fail();
+                if let Some(native) = &self.native {
+                    let serial = c.serial;
+                    let album = (section == Add).then(|| c.album.clone());
+                    let name = c.name.read(cx).text.trim().to_owned();
+                    let description = c.description.read(cx).text.clone();
+                    let ids = c.selected.clone();
+                    native.request(
+                        cx,
+                        move |p| p.catalog.serial == serial,
+                        move |api| api.save_playlist(album, name, description, ids),
+                        move |p, result, cx| p.receive_catalog(serial, true, result, cx),
+                    );
                 }
             }
             Play => {
-                if let Some(index) = self.catalog.visible.first().copied() {
+                if let Some(index) = self
+                    .catalog
+                    .visible
+                    .iter()
+                    .copied()
+                    .find(|&i| !self.catalog.tracks[i].missing_stream())
+                    .or_else(|| self.catalog.visible.first().copied())
+                {
                     self.choose_song(self.catalog.serial, index, window, cx);
                 }
             }
@@ -628,17 +459,17 @@ impl Player {
             .and_then(|track| track.id.as_ref())
             == Some(id)
         {
-            c.pending = None;
             self.send_control(Control::Toggle);
-        } else if self
-            .browser
-            .as_ref()
-            .is_some_and(|b| b.play_library(serial, index, id).is_ok())
-        {
-            c.pending = Some((index, Instant::now()));
-            c.notice = None;
-        } else {
-            c.notice = Some("Не удалось запустить трек.");
+        } else if let Some(native) = &mut self.native {
+            let title = match c.section {
+                Section::Album => c.album.track.title.as_str(),
+                Section::Explore => "Обзор",
+                Section::General => "Для вас",
+                _ => "Мои треки",
+            };
+            native
+                .deck
+                .start(&c.tracks, index, title, c.notice.is_some());
         }
         cx.notify();
     }
@@ -677,9 +508,7 @@ impl Player {
                 == Some(&row.track.id);
             (
                 playing,
-                if c.pending.is_some_and(|p| p.0 == index) {
-                    "\u{e895}"
-                } else if playing && self.playback.playing {
+                if playing && self.playback.playing {
                     "\u{e769}"
                 } else {
                     "\u{e768}"
@@ -784,7 +613,7 @@ impl Player {
             if creating {
                 body = body.child(row().child(input(&c.name)).child(input(&c.description)));
             }
-        } else if matches!(section, Album | AlbumMine) {
+        } else if section == Album {
             body = body.child(
                 row()
                     .child(if c.album.is_album {
@@ -793,20 +622,6 @@ impl Player {
                         ctl("album-back", "← Плейлисты", Show(Lists), false)
                     })
                     .child(title(c.album.track.title.clone()))
-                    .when(c.album.my_tracks, |r| {
-                        r.child(ctl(
-                            "full-release",
-                            "Весь альбом",
-                            Show(Album),
-                            section == Album,
-                        ))
-                        .child(ctl(
-                            "my-release",
-                            "Мои треки",
-                            Show(AlbumMine),
-                            section == AlbumMine,
-                        ))
-                    })
                     .when(c.album.editable, |r| {
                         r.child(ctl("add-tracks", "+  Треки", Show(Add), true))
                     }),
@@ -857,7 +672,6 @@ impl Player {
         }
         if c.state != SearchState::Ready {
             let message = match c.state {
-                SearchState::Login => "Войди в VK, чтобы открыть свою музыку",
                 SearchState::Failed if section == Artists => "Не удалось загрузить подписки",
                 SearchState::Failed => "Не удалось загрузить медиатеку",
                 _ if section == Artists => "Загружаем подписки…",
@@ -872,15 +686,6 @@ impl Player {
                     .justify_center()
                     .gap(px(14.))
                     .child(div().text_color(rgb(colors.muted)).child(message))
-                    .when(c.state == SearchState::Login, |r| {
-                        r.child(button(
-                            "catalog-login",
-                            "Войти в VK",
-                            Action::Show(Page::Vk),
-                            true,
-                            cx,
-                        ))
-                    })
                     .when(c.state == SearchState::Failed, |r| {
                         r.child(ctl("retry-list", "Обновить", Refresh, true))
                     }),
@@ -912,19 +717,16 @@ impl Player {
                         .text_size(px(13.))
                         .child(label),
                 )
-                .when(
-                    matches!(section, Album | AlbumMine) && c.album.is_album,
-                    |r| {
-                        r.child(self.edits.decorate(
-                            row().id("album-action"),
-                            "album",
-                            c.serial,
-                            0,
-                            &c.album,
-                            cx,
-                        ))
-                    },
-                )
+                .when(section == Album && c.album.is_album, |r| {
+                    r.child(self.edits.decorate(
+                        row().id("album-action"),
+                        "album",
+                        c.serial,
+                        0,
+                        &c.album,
+                        cx,
+                    ))
+                })
                 .when(section.playable() && count > 0, |r| {
                     r.child(ctl("start-list", "Слушать", Play, true))
                 }),
@@ -938,8 +740,6 @@ impl Player {
                 "Пока нет плейлистов. Создай первый кнопкой «+ Плейлист»."
             } else if section == Artists {
                 "Здесь появятся исполнители, на которых ты подпишешься в VK"
-            } else if section == AlbumMine {
-                "В моей музыке нет треков из этого альбома"
             } else if section == Album && c.album.is_album {
                 "В этом альбоме пока нет доступных треков"
             } else if section == Album {

@@ -37,7 +37,7 @@ pub fn logo(edge: f32) -> impl IntoElement {
 }
 
 pub fn register() {
-    // Separate taskbar grouping from other GPUI and WebView2 applications.
+    // Separate taskbar grouping from other GPUI applications.
     unsafe {
         let _ = SetCurrentProcessExplicitAppUserModelID(w!("Belyash.MusicPlayer"));
     }

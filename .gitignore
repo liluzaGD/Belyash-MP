@@ -18,6 +18,7 @@
 Thumbs.db
 Desktop.ini
 **/WebView2/
+**/vk-session.bin
 **/settings.json
 *.repository
 **/.env
