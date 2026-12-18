@@ -13,22 +13,27 @@ use windows::{
 };
 use windows_core::HSTRING;
 
+mod resume;
+
 const ENDED: u8 = 1;
 const FAILED: u8 = 2;
+const OPENED: u8 = 3;
 const TICKS: f64 = 10_000_000.0;
 
 struct Stream {
     player: MediaPlayer,
     event: Arc<AtomicU8>,
+    resume_at: Option<f64>,
 }
 
 impl Stream {
-    fn open(url: &str, volume: f64) -> windows_core::Result<Self> {
+    fn open(url: &str, volume: f64, seconds: f64) -> windows_core::Result<Self> {
         let uri = Uri::CreateUri(&HSTRING::from(url))?;
         let source = MediaSource::CreateFromUri(&uri)?;
         let stream = Self {
             player: MediaPlayer::new()?,
             event: Arc::default(),
+            resume_at: (seconds > 0.).then_some(seconds),
         };
         stream.player.SetVolume(volume)?;
         // Each stream has its own event slot, so a late callback cannot advance a new queue.
@@ -46,9 +51,39 @@ impl Stream {
                 failed.store(FAILED, Ordering::Release);
                 Ok(())
             }))?;
+        if stream.resume_at.is_some() {
+            let opened = stream.event.clone();
+            stream
+                .player
+                .MediaOpened(&TypedEventHandler::new(move |_, _| {
+                    let _ = opened.compare_exchange(0, OPENED, Ordering::AcqRel, Ordering::Acquire);
+                    Ok(())
+                }))?;
+        }
+        stream.player.SetAutoPlay(false)?;
         stream.player.SetSource(&source)?;
-        stream.player.Play()?;
+        if stream.resume_at.is_none() {
+            stream.player.Play()?;
+        }
         Ok(stream)
+    }
+
+    // MediaPlayer opens the source asynchronously. Wait for the timeline
+    // before seeking so no audio from the start leaks through on resume.
+    fn resume_opened(&mut self) -> windows_core::Result<()> {
+        let Some(seconds) = self.resume_at else {
+            return Ok(());
+        };
+        let session = self.player.PlaybackSession()?;
+        let duration = session.NaturalDuration()?.Duration;
+        if duration > 0 && session.CanSeek()? {
+            session.SetPosition(TimeSpan {
+                Duration: ((seconds * TICKS) as i64).min(duration.saturating_sub(1)),
+            })?;
+        }
+        self.player.Play()?;
+        self.resume_at = None;
+        Ok(())
     }
 }
 
@@ -61,6 +96,10 @@ impl Drop for Stream {
 
 pub struct Deck {
     stream: Option<Stream>,
+    history: Option<resume::History>,
+    position: f64,
+    waiting: bool,
+    refresh_needed: bool,
     rows: Vec<SearchTrack>,
     order: Vec<usize>,
     cursor: usize,
@@ -76,6 +115,10 @@ impl Default for Deck {
     fn default() -> Self {
         Self {
             stream: None,
+            history: None,
+            position: 0.,
+            waiting: false,
+            refresh_needed: false,
             rows: vec![],
             order: vec![],
             cursor: 0,
@@ -90,6 +133,18 @@ impl Default for Deck {
 }
 
 impl Deck {
+    pub fn with_modes(shuffled: bool, repeat: Repeat) -> Self {
+        Self {
+            shuffled,
+            repeat,
+            ..Default::default()
+        }
+    }
+
+    pub fn modes(&self) -> (bool, Repeat) {
+        (self.shuffled, self.repeat)
+    }
+
     pub fn current(&self) -> Option<&SearchTrack> {
         self.rows.get(*self.order.get(self.cursor)?)
     }
@@ -127,7 +182,9 @@ impl Deck {
         if self.shuffled {
             self.reorder();
         }
-        self.play(self.cursor)
+        let started = self.play(self.cursor);
+        self.save_queue();
+        started
     }
 
     fn reorder(&mut self) {
@@ -149,21 +206,93 @@ impl Deck {
         let Some(&index) = self.order.get(cursor) else {
             return false;
         };
-        let Some(url) = self.rows[index]
+        self.cursor = cursor;
+        self.position = 0.;
+        self.open_current(index)
+    }
+
+    fn open_current(&mut self, index: usize) -> bool {
+        self.stream = None;
+        self.error = None;
+        let url = self.rows[index]
             .source
             .as_ref()
-            .and_then(|s| s.stream.as_ref())
-        else {
-            return false;
+            .and_then(|s| s.stream.as_ref());
+        self.waiting = url.is_none();
+        self.refresh_needed = self.waiting;
+        let Some(url) = url else {
+            // Restored tracks have metadata but need a fresh VK stream.
+            return true;
         };
-        self.stream = None;
-        self.cursor = cursor;
-        self.stream = Stream::open(url.as_str(), self.volume).ok();
-        self.error = self
-            .stream
-            .is_none()
-            .then_some("Windows не удалось открыть поток VK.");
+        self.stream = Stream::open(url.as_str(), self.volume, self.position).ok();
+        if self.stream.is_none() {
+            self.stream_failed();
+        }
         self.stream.is_some()
+    }
+
+    fn stream_failed(&mut self) {
+        self.stream = None;
+        // Signed VK stream URLs can expire while the player is paused. Let a
+        // manual retry resolve the ID again without losing the queue or time.
+        self.rows[self.order[self.cursor]].source = None;
+        self.error = Some("Не удалось открыть поток VK. Нажми ▶, чтобы запросить его заново.");
+    }
+
+    pub fn refresh_ids(&mut self) -> Option<Vec<String>> {
+        if !std::mem::take(&mut self.refresh_needed) || self.current()?.source.is_some() {
+            return None;
+        }
+        // Fetch a small window in playback order, even for a very large library.
+        let mut ids = Vec::new();
+        for &i in self.order[self.cursor..]
+            .iter()
+            .take(12)
+            .chain(self.order[..self.cursor].iter().rev().take(2))
+        {
+            let row = &self.rows[i];
+            if row.source.is_none() && !ids.contains(&row.track.id) {
+                ids.push(row.track.id.clone());
+            }
+        }
+        Some(ids)
+    }
+
+    pub fn refresh_rows(&mut self, tracks: &[SearchTrack]) {
+        if self.rows.is_empty() || tracks.is_empty() {
+            return;
+        }
+        let fresh: std::collections::HashMap<_, _> = tracks
+            .iter()
+            .filter(|r| r.source.as_ref().is_some_and(|s| s.stream.is_some()))
+            .map(|r| (&r.track.id, r))
+            .collect();
+        for row in &mut self.rows {
+            if row.source.is_none()
+                && let Some(&track) = fresh.get(&row.track.id)
+            {
+                *row = track.clone();
+                row.image = None;
+            }
+        }
+        if self.waiting && self.current().is_some_and(|r| r.source.is_some()) {
+            self.open_current(self.order[self.cursor]);
+        }
+    }
+
+    pub fn finish_refresh(&mut self, ids: &[String], tracks: &[SearchTrack]) {
+        self.refresh_rows(tracks);
+        if self
+            .current()
+            .is_some_and(|r| r.source.is_none() && ids.contains(&r.track.id))
+        {
+            self.refresh_needed = false;
+            if self.waiting {
+                self.waiting = false;
+                self.error =
+                    Some("Трек пока недоступен. Нажми ▶ для повтора или выбери другой трек.");
+            }
+        }
     }
 
     pub fn select(&mut self, index: usize, id: &str) -> bool {
@@ -191,6 +320,7 @@ impl Deck {
             Control::Shuffle => {
                 self.shuffled = !self.shuffled;
                 self.reorder();
+                self.save_queue();
             }
             Control::Repeat => {
                 self.repeat = match self.repeat {
@@ -216,7 +346,10 @@ impl Deck {
                 }
             }
             Control::Toggle => {
-                if let Some(stream) = &self.stream {
+                if self.waiting || self.stream.as_ref().is_some_and(|s| s.resume_at.is_some()) {
+                    self.waiting = false;
+                    self.stream = None;
+                } else if let Some(stream) = &self.stream {
                     let playing = stream
                         .player
                         .PlaybackSession()
@@ -231,19 +364,31 @@ impl Deck {
                     if result.is_err() {
                         self.error = Some("Ошибка воспроизведения Windows.");
                     }
-                } else {
-                    self.play(self.cursor);
+                } else if let Some(&index) = self.order.get(self.cursor) {
+                    self.open_current(index);
                 }
             }
             Control::Seek(fraction) => {
-                if let Some(stream) = &self.stream
-                    && let Ok(session) = stream.player.PlaybackSession()
-                    && let Ok(duration) = session.NaturalDuration()
-                {
-                    let _ = session.SetPosition(TimeSpan {
-                        Duration: (duration.Duration as f64 * fraction.clamp(0., 1.)) as i64,
-                    });
+                let fraction = fraction.clamp(0., 1.);
+                let Some(row) = self.current() else { return };
+                let seconds = fraction * row.track.duration;
+                if let Some(stream) = &mut self.stream {
+                    if stream.resume_at.is_some() {
+                        stream.resume_at = Some(seconds);
+                        self.position = seconds;
+                    } else if let Ok(session) = stream.player.PlaybackSession()
+                        && let Ok(duration) = session.NaturalDuration()
+                        && duration.Duration > 0
+                    {
+                        let ticks = (duration.Duration as f64 * fraction) as i64;
+                        if session.SetPosition(TimeSpan { Duration: ticks }).is_ok() {
+                            self.position = ticks as f64 / TICKS;
+                        }
+                    }
+                } else {
+                    self.position = seconds;
                 }
+                self.checkpoint(true);
             }
         }
     }
@@ -263,22 +408,23 @@ impl Deck {
     }
 
     pub fn snapshot(&mut self) -> Playback {
-        if let Some(stream) = &self.stream {
+        if let Some(stream) = &mut self.stream {
             match stream.event.swap(0, Ordering::AcqRel) {
                 ENDED => {
                     self.stream = None;
+                    self.position = 0.;
                     if let Some(cursor) = self.next(true) {
                         self.play(cursor);
                     }
                 }
-                FAILED => {
-                    self.stream = None;
-                    self.error = Some("Windows не удалось воспроизвести поток VK. Обнови список.");
-                }
+                FAILED => self.stream_failed(),
+                OPENED if stream.resume_opened().is_err() => self.stream_failed(),
                 _ => {}
             }
         }
         let mut state = Playback {
+            playing: self.waiting || self.stream.as_ref().is_some_and(|s| s.resume_at.is_some()),
+            position: self.position,
             volume: Some(self.volume),
             can_skip: self.order.len() > 1,
             can_toggle: !self.order.is_empty(),
@@ -288,6 +434,7 @@ impl Deck {
         };
         if let Some(row) = self.current() {
             state.duration = row.track.duration;
+            state.can_seek = state.duration > 0. && self.stream.is_none();
             state.track = Some(Track {
                 id: Some(row.track.id.clone()),
                 library_id: row.library_id.clone(),
@@ -299,12 +446,13 @@ impl Deck {
             });
         }
         if let Some(stream) = &self.stream
+            && stream.resume_at.is_none()
             && let Ok(session) = stream.player.PlaybackSession()
         {
             state.playing = session.PlaybackState().ok() == Some(MediaPlaybackState::Playing);
             state.position = session
                 .Position()
-                .map_or(0.0, |v| v.Duration as f64 / TICKS);
+                .map_or(self.position, |v| v.Duration as f64 / TICKS);
             if let Ok(value) = session.NaturalDuration()
                 && value.Duration > 0
             {
@@ -312,6 +460,8 @@ impl Deck {
                 state.can_seek = session.CanSeek().unwrap_or(false);
             }
         }
+        self.position = state.position;
+        self.checkpoint(!state.playing);
         state
     }
 }
@@ -323,6 +473,38 @@ mod tests {
         thread,
         time::{Duration, Instant},
     };
+
+    #[test]
+    fn modes_survive_reopening_the_player_and_can_be_switched_off() {
+        let mut deck = Deck::default();
+        for expected in [Repeat::Queue, Repeat::Audio, Repeat::None] {
+            deck.control(Control::Shuffle);
+            deck.control(Control::Repeat);
+            let (shuffle, repeat) = deck.modes();
+            let prefs = crate::theme::Settings {
+                shuffle,
+                repeat,
+                ..Default::default()
+            };
+            let saved = serde_json::to_vec(&prefs).unwrap();
+            let loaded: crate::theme::Settings = serde_json::from_slice(&saved).unwrap();
+            deck = Deck::with_modes(loaded.shuffle, loaded.repeat);
+            let status = deck.snapshot();
+            assert_eq!(status.shuffled, Some(expected != Repeat::Audio));
+            assert_eq!(status.repeat, Some(expected));
+            assert!(status.track.is_none());
+            deck.order = vec![0, 1, 2];
+            deck.cursor = 2;
+            assert_eq!(
+                deck.next(true),
+                match expected {
+                    Repeat::None => None,
+                    Repeat::Queue => Some(0),
+                    Repeat::Audio => Some(2),
+                }
+            );
+        }
+    }
 
     #[test]
     fn shuffle_preserves_current_and_restores_original_order() {
@@ -366,13 +548,12 @@ mod tests {
         assert_eq!(deck.queue().tracks.len(), 1);
     }
 
-    #[test]
-    #[ignore = "requires Windows Media Foundation and an audio output"]
-    fn windows_plays_silent_wav_to_completion() {
+    fn silent_wav(seconds: u32) -> std::path::PathBuf {
         let file = std::env::temp_dir().join(format!("belyash-audio-{}.wav", fastrand::u64(..)));
-        // One second of 8 kHz, mono 16-bit silence, with the player muted as well.
+        // 8 kHz, mono 16-bit silence.
+        let len = 16000_u32 * seconds;
         let mut wav = b"RIFF".to_vec();
-        wav.extend(16036_u32.to_le_bytes());
+        wav.extend((len + 36).to_le_bytes());
         wav.extend(b"WAVEfmt ");
         wav.extend(16_u32.to_le_bytes());
         wav.extend(1_u16.to_le_bytes());
@@ -382,11 +563,88 @@ mod tests {
         wav.extend(2_u16.to_le_bytes());
         wav.extend(16_u16.to_le_bytes());
         wav.extend(b"data");
-        wav.extend(16000_u32.to_le_bytes());
-        wav.resize(16044, 0);
+        wav.extend(len.to_le_bytes());
+        wav.resize(44 + len as usize, 0);
         std::fs::write(&file, wav).unwrap();
+        file
+    }
+
+    #[test]
+    #[ignore = "requires Windows Media Foundation and an audio output"]
+    fn windows_queue_resumes_at_saved_time_and_seeks() {
+        let file = silent_wav(10);
+        let path = file.with_extension("json");
+        let mut source = crate::vk::Source::default();
+        source.stream = Some(url::Url::from_file_path(&file).unwrap());
+        let row = SearchTrack {
+            track: crate::playback::QueueTrack {
+                id: "42_1".into(),
+                duration: 10.,
+                ..Default::default()
+            },
+            source: Some(Arc::new(source)),
+            ..Default::default()
+        };
+        let mut deck = Deck::default();
+        deck.restore(42, Some(path.clone()));
+        deck.control(Control::Volume(0.));
+        assert!(deck.start(std::slice::from_ref(&row), 0, "Test", false));
+        let wait_for = |deck: &mut Deck, min: f64, max: f64| {
+            let start = Instant::now();
+            loop {
+                let state = deck.snapshot();
+                if state.playing && state.can_seek && (min..max).contains(&state.position) {
+                    break;
+                }
+                assert!(
+                    start.elapsed() < Duration::from_secs(4),
+                    "Expected {min}..{max}, got {state:?}, error {:?}",
+                    deck.error
+                );
+                thread::sleep(Duration::from_millis(40));
+            }
+        };
+        wait_for(&mut deck, 0., 2.);
+        deck.control(Control::Seek(0.6));
+        wait_for(&mut deck, 5.9, 7.);
+        deck.control(Control::Toggle);
+        deck.checkpoint(true);
+        drop(deck);
+
+        let mut restored = Deck::default();
+        restored.restore(42, Some(path.clone()));
+        restored.control(Control::Volume(0.));
+        let paused = restored.snapshot();
+        assert!(!paused.playing && paused.can_seek && (5.9..7.).contains(&paused.position));
+        restored.control(Control::Toggle);
+        let ids = restored.refresh_ids().unwrap();
+        restored.finish_refresh(&ids, &[row]);
+        wait_for(&mut restored, 5.9, 7.5);
+        restored.control(Control::Seek(0.25));
+        wait_for(&mut restored, 2.4, 3.5);
+        restored
+            .stream
+            .as_ref()
+            .unwrap()
+            .event
+            .store(FAILED, Ordering::Release);
+        let failed = restored.snapshot();
+        assert!(!failed.playing && restored.refresh_ids().is_none());
+        restored.control(Control::Toggle);
+        assert_eq!(restored.refresh_ids().unwrap(), ["42_1"]);
+        assert_eq!(restored.snapshot().position, failed.position);
+        drop(restored);
+        for f in [file, path.with_extension("position.json"), path] {
+            let _ = std::fs::remove_file(f);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires Windows Media Foundation and an audio output"]
+    fn windows_plays_silent_wav_to_completion() {
+        let file = silent_wav(1);
         let uri = url::Url::from_file_path(&file).unwrap();
-        let result = Stream::open(uri.as_str(), 0.0).map(|stream| {
+        let result = Stream::open(uri.as_str(), 0.0, 0.).map(|stream| {
             let start = Instant::now();
             while stream.event.load(Ordering::Acquire) == 0
                 && start.elapsed() < Duration::from_secs(8)

@@ -7,12 +7,14 @@ use crate::{
 pub(super) struct Native {
     client: Client,
     generation: u64,
+    refreshing: bool,
     pub deck: Deck,
     pub error: Option<&'static str>,
 }
 
 impl Drop for Native {
     fn drop(&mut self) {
+        self.deck.checkpoint(true);
         self.client.close();
     }
 }
@@ -63,10 +65,14 @@ impl Player {
         cx: &mut Context<Self>,
     ) {
         let generation = self.generation;
+        let mut deck = Deck::with_modes(self.preferences.shuffle, self.preferences.repeat);
+        deck.restore(client.user_id(), self.store.queue_path(client.user_id()));
+        self.playback = deck.snapshot();
         self.native = Some(Native {
             client,
             generation,
-            deck: Deck::default(),
+            refreshing: false,
+            deck,
             error: None,
         });
         self.access = Access::Active;
@@ -85,6 +91,26 @@ impl Player {
                         }
                         let previous = native.deck.error;
                         let snapshot = native.deck.snapshot();
+                        if !native.refreshing
+                            && let Some(ids) = native.deck.refresh_ids()
+                        {
+                            native.refreshing = true;
+                            let requested = ids.clone();
+                            native.request(
+                                cx,
+                                |_| true,
+                                move |client| client.queue_tracks(&requested),
+                                move |p, result, _| {
+                                    if let Some(native) = &mut p.native {
+                                        native.refreshing = false;
+                                        native.deck.finish_refresh(
+                                            &ids,
+                                            result.as_deref().unwrap_or_default(),
+                                        );
+                                    }
+                                },
+                            );
+                        }
                         if previous != native.deck.error {
                             cx.notify();
                         }
@@ -109,8 +135,15 @@ fn automatic_login_library_and_logout() {
     let (store, requests) = crate::vk::tests::saved_fixture(vec![
         json!({"response":{"id":42}}),
         json!({"response":{"count":0,"items":[]}}),
-        json!({"response":{"count":1,"items":[{"owner_id":42,"id":67,"title":"Test","artist":"Artist"}]}}),
+        json!({"response":{"count":1,"items":[{"owner_id":42,"id":67,"title":"Test","artist":"Artist","duration":120,"url":"https://vkuseraudio.net/test"}]}}),
     ]);
+    let path = store.queue_path(42).unwrap();
+    let queue = json!({
+        "user":42, "title":"Saved", "shuffled":false, "partial":false,
+        "order":[0], "initial":{"revision":1,"cursor":0,"seconds":26.0},
+        "rows":[{"id":"42_67","title":"Test","artist":"Artist","credits":[],"duration":120.0}]
+    });
+    std::fs::write(&path, queue.to_string()).unwrap();
     let dir = std::env::temp_dir().join(format!("belyash-test-profile-{:016x}", fastrand::u64(..)));
     std::fs::create_dir_all(&dir).unwrap();
     let cleanup_store = store.clone();
@@ -152,6 +185,17 @@ fn automatic_login_library_and_logout() {
                             if !ready {
                                 return false;
                             }
+                            assert_eq!(p.playback.position, 26.);
+                            assert!(p.playback.can_seek && !p.playback.playing);
+                            assert_eq!(p.native.as_ref().unwrap().deck.queue().title, "Saved");
+                            let bar =
+                                Bounds::new(gpui::point(px(10.), px(0.)), size(px(400.), px(4.)));
+                            p.slider_drag = Some(SliderDrag::Seek(bar, 0.));
+                            p.drag_slider(px(210.), cx);
+                            assert!(matches!(p.slider_drag, Some(SliderDrag::Seek(_, 0.5))));
+                            assert_eq!(p.native.as_mut().unwrap().deck.snapshot().position, 26.);
+                            p.release_slider(px(310.), cx);
+                            assert_eq!(p.native.as_mut().unwrap().deck.snapshot().position, 90.);
                             p.act(Action::Show(Page::Settings), w, cx);
                             p.act(Action::Preference(Preference::AskLogout), w, cx);
                             p.act(Action::Preference(Preference::Logout), w, cx);
@@ -181,6 +225,13 @@ fn automatic_login_library_and_logout() {
         std::thread::sleep(Duration::from_millis(100));
     }
     cleanup_store.clear().unwrap();
+    let progress = path.with_extension("position.json");
+    let mut deck = Deck::default();
+    deck.restore(42, Some(path.clone()));
+    assert_eq!(deck.snapshot().position, 90.);
+    drop(deck);
+    std::fs::remove_file(progress).unwrap();
+    std::fs::remove_file(path).unwrap();
     assert!(success.get());
     let requests = requests.join().unwrap();
     assert_eq!(requests[0].0, "account.getProfileInfo");

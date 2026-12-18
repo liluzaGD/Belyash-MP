@@ -18,12 +18,14 @@ use crate::{
 mod access;
 mod library;
 mod links;
+mod lyrics;
 mod native;
 mod rows;
 mod search;
 mod settings;
 mod transport;
 mod updates;
+mod winter;
 use access::{Access, AccessAction};
 use library::{Catalog, CatalogAction};
 use search::Search;
@@ -88,6 +90,8 @@ enum Action {
     Update(UpdateAction),
     Show(Page),
     ToggleQueue,
+    ToggleLyrics,
+    RetryLyrics,
     Library(LibraryAction),
     Catalog(CatalogAction),
     AskRemove(LibrarySlot),
@@ -104,6 +108,12 @@ enum Action {
     Mute,
 }
 
+#[derive(Clone, Copy)]
+enum SliderDrag {
+    Volume(Bounds<Pixels>),
+    Seek(Bounds<Pixels>, f64),
+}
+
 struct Player {
     access: Access,
     login_error: Option<&'static str>,
@@ -116,10 +126,12 @@ struct Player {
     preferences: Settings,
     settings: SettingsView,
     updates: UpdateView,
+    snow: Option<gpui::Entity<winter::Snow>>,
     focus: FocusHandle,
     playback: Playback,
     last_volume: f64,
-    volume_drag: Option<Bounds<Pixels>>,
+    slider_drag: Option<SliderDrag>,
+    lyrics: lyrics::Lyrics,
     cover: Option<Arc<Image>>,
     cover_task: Option<Task<()>>,
     queue: Option<Queue>,
@@ -139,7 +151,7 @@ impl Player {
     fn with_store(window: &mut Window, cx: &mut Context<Self>, store: crate::auth::Store) -> Self {
         let preferences = Settings::load();
         cx.set_global(preferences.palette());
-        brand::install_icons(window);
+        brand::install_icons(window, false);
         brand::update_caption(window, preferences);
         cx.observe_window_appearance(window, |player, window, _| {
             brand::update_caption(window, player.preferences);
@@ -151,11 +163,28 @@ impl Player {
         cx.observe_window_bounds(window, move |player, window, _| {
             if window.scale_factor() != scale {
                 scale = window.scale_factor();
-                brand::install_icons(window);
+                brand::install_icons(window, player.snow.is_some());
             }
             player.layout_login(window);
         })
         .detach();
+        cx.observe_window_activation(window, |player, window, cx| {
+            if window.is_window_active() {
+                player.refresh_winter(window, cx);
+                if player.snow.is_some() {
+                    cx.notify();
+                }
+            } else if player.slider_drag.take().is_some() {
+                cx.notify();
+            }
+        })
+        .detach();
+        cx.on_app_quit(|player, _| {
+            player.native = None;
+            std::future::ready(())
+        })
+        .detach();
+        cx.defer_in(window, Player::schedule_winter);
         cx.defer_in(window, Player::restore_session);
         cx.defer_in(window, |player, _, cx| player.schedule_updates(cx));
 
@@ -171,10 +200,12 @@ impl Player {
             preferences,
             settings: SettingsView::new(cx),
             updates: UpdateView::new(cx),
+            snow: None,
             focus,
             playback: Playback::default(),
             last_volume: 0.75,
-            volume_drag: None,
+            slider_drag: None,
+            lyrics: Default::default(),
             cover: None,
             cover_task: None,
             queue: None,
@@ -188,7 +219,7 @@ impl Player {
     }
 
     fn update_playback(&mut self, mut snapshot: Playback, window: &Window, cx: &mut Context<Self>) {
-        if self.volume_drag.is_some() && snapshot.volume.is_some() {
+        if matches!(self.slider_drag, Some(SliderDrag::Volume(_))) && snapshot.volume.is_some() {
             snapshot.volume = self.playback.volume;
         }
         if self.playback == snapshot {
@@ -237,8 +268,17 @@ impl Player {
         {
             self.remove_confirmation = None;
         }
+        let changed_song = changed_track
+            || self.playback.track.as_ref().map(|t| (&t.title, &t.artist))
+                != snapshot.track.as_ref().map(|t| (&t.title, &t.artist));
         self.playback = snapshot;
+        if changed_song {
+            self.load_lyrics(window, cx);
+        }
         if changed_track {
+            if matches!(self.slider_drag, Some(SliderDrag::Seek(..))) {
+                self.slider_drag = None;
+            }
             self.queue_failed = false;
         }
         if (changed_track || changed_order) && self.queue.is_some() {
@@ -289,11 +329,20 @@ impl Player {
         if self.settings.logout == Logout::Clearing {
             return;
         }
+        if self.updates.busy()
+            && matches!(
+                action,
+                Action::Access(_) | Action::Preference(Preference::AskLogout | Preference::Logout)
+            )
+        {
+            return;
+        }
         match action {
             Action::Access(action) => self.access_action(action, window, cx),
             Action::Update(action) => self.update_action(action, window, cx),
             _ if self.access != Access::Active => return,
             Action::Show(page) => {
+                self.lyrics.close();
                 if self.settings.logout == Logout::Confirm {
                     self.settings.logout = Logout::Idle;
                 }
@@ -336,7 +385,10 @@ impl Player {
                 self.search.reset();
                 window.focus(&self.search.input.read(cx).focus.clone(), cx);
             }
+            Action::ToggleLyrics => self.toggle_lyrics(window, cx),
+            Action::RetryLyrics => self.load_lyrics(window, cx),
             Action::ToggleQueue => {
+                self.lyrics.close();
                 self.remove_confirmation = None;
                 self.queue_failed = false;
                 if self.queue.is_some() {
@@ -374,6 +426,17 @@ impl Player {
     fn send_control(&mut self, control: Control) {
         if let Some(native) = &mut self.native {
             native.deck.control(control);
+            if matches!(control, Control::Shuffle | Control::Repeat) {
+                let (shuffle, repeat) = native.deck.modes();
+                self.preferences.shuffle = shuffle;
+                self.preferences.repeat = repeat;
+                self.playback.shuffled = Some(shuffle);
+                self.playback.repeat = Some(repeat);
+                self.save_preferences();
+                if matches!(control, Control::Shuffle) && self.queue.is_some() {
+                    self.refresh_queue();
+                }
+            }
         }
     }
 
@@ -390,14 +453,15 @@ impl Player {
             .border_color(rgb(colors.stroke))
             .px(px(15.))
             .py(px(17.))
+            .when(self.snow.is_some(), |v| v.pt(px(34.)))
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap(px(11.))
                     .px(px(8.))
-                    .mb(px(32.))
-                    .child(logo(42.))
+                    .mb(px(if self.snow.is_some() { 15. } else { 32. }))
+                    .child(self.app_logo(42.))
                     .child(
                         div()
                             .flex()
@@ -453,7 +517,15 @@ impl Player {
                 .w_full()
                 .mt(px(5.)),
             )
-            .child(div().flex_1())
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .when_some(self.snow.as_ref(), |v, snow| {
+                        v.child(winter::landscape(snow))
+                    }),
+            )
             .children(self.update_prompt(cx))
             .child(
                 button(
@@ -469,6 +541,7 @@ impl Player {
 
     fn header(&self, cx: &Context<Self>) -> Div {
         let title = match self.page {
+            _ if self.lyrics.open => "Текст песни",
             Page::NowPlaying => "Сейчас играет",
             Page::Search if self.search.on_artist() => "Исполнитель",
             Page::Search if self.search.comes_from_library() => "Медиатека",
@@ -483,6 +556,7 @@ impl Player {
             .h(px(HEADER))
             .px(px(26.))
             .gap(px(6.))
+            .when(self.snow.is_some(), |v| v.pt(px(16.)))
             .child(
                 div()
                     .text_size(px(17.))
@@ -490,8 +564,30 @@ impl Player {
                     .child(title),
             )
             .child(div().flex_1())
+            .when(self.lyrics.open, |row| {
+                row.child(button(
+                    "lyrics-close",
+                    "Закрыть текст",
+                    Action::ToggleLyrics,
+                    true,
+                    cx,
+                ))
+            })
             .when(
-                self.page == Page::NowPlaying
+                !self.lyrics.open && self.page == Page::NowPlaying && self.playback.track.is_some(),
+                |row| {
+                    row.child(button(
+                        "lyrics",
+                        "Текст песни",
+                        Action::ToggleLyrics,
+                        false,
+                        cx,
+                    ))
+                },
+            )
+            .when(
+                !self.lyrics.open
+                    && self.page == Page::NowPlaying
                     && (self.queue.is_some() || self.playback.track.is_some()),
                 |row| {
                     let open = self.queue.is_some();
@@ -508,7 +604,7 @@ impl Player {
                     ))
                 },
             )
-            .when(self.page == Page::Library, |row| {
+            .when(!self.lyrics.open && self.page == Page::Library, |row| {
                 row.child(button(
                     "library-refresh",
                     "Обновить",
@@ -520,6 +616,9 @@ impl Player {
     }
 
     fn main_content(&self, window: &Window, cx: &Context<Self>) -> Div {
+        if self.lyrics.open {
+            return self.lyrics_content(window, cx);
+        }
         let colors = crate::theme::palette(cx);
         if self.page == Page::Settings {
             return self.settings_content(window, cx);
@@ -854,21 +953,22 @@ impl Render for Player {
             .track_focus(&self.focus)
             .on_mouse_move(cx.listener(|player, event: &gpui::MouseMoveEvent, _, cx| {
                 if event.dragging() {
-                    player.drag_volume(event.position.x, cx);
-                } else {
-                    player.volume_drag = None;
+                    player.drag_slider(event.position.x, cx);
+                } else if player.slider_drag.take().is_some() {
+                    cx.notify();
                 }
             }))
             .on_mouse_up(
                 gpui::MouseButton::Left,
                 cx.listener(|player, event: &gpui::MouseUpEvent, _, cx| {
-                    player.drag_volume(event.position.x, cx);
-                    player.volume_drag = None;
+                    player.release_slider(event.position.x, cx);
                 }),
             )
             .on_mouse_up_out(
                 gpui::MouseButton::Left,
-                cx.listener(|player, _, _, _| player.volume_drag = None),
+                cx.listener(|player, event: &gpui::MouseUpEvent, _, cx| {
+                    player.release_slider(event.position.x, cx);
+                }),
             )
             .bg(rgb(colors.background))
             .text_color(rgb(colors.text))
@@ -876,7 +976,18 @@ impl Render for Player {
             .text_size(px(14.))
             .on_key_down(
                 cx.listener(|player, event: &gpui::KeyDownEvent, window, cx| {
-                    if player.page == Page::Settings && !event.is_held {
+                    if player.lyrics.open && player.lyrics.scroll_key(event.keystroke.key.as_str())
+                    {
+                        cx.notify();
+                        cx.stop_propagation();
+                        return;
+                    }
+                    if player.lyrics.open && event.keystroke.key == "escape" && !event.is_held {
+                        player.act(Action::ToggleLyrics, window, cx);
+                        cx.stop_propagation();
+                        return;
+                    }
+                    if !player.lyrics.open && player.page == Page::Settings && !event.is_held {
                         if player.updates.editing
                             && player.updates.field.read(cx).focus.is_focused(window)
                         {
@@ -922,7 +1033,7 @@ impl Render for Player {
                         cx.stop_propagation();
                         return;
                     }
-                    if player.page == Page::Search && !event.is_held {
+                    if !player.lyrics.open && player.page == Page::Search && !event.is_held {
                         match event.keystroke.key.as_str() {
                             "escape" if player.search.in_collection() => {
                                 player.act(Action::SearchBack, window, cx)
@@ -935,7 +1046,7 @@ impl Render for Player {
                         cx.stop_propagation();
                         return;
                     }
-                    if event.is_held || player.page != Page::NowPlaying {
+                    if event.is_held || (!player.lyrics.open && player.page != Page::NowPlaying) {
                         return;
                     }
                     let control = match event.keystroke.key.as_str() {
@@ -961,6 +1072,7 @@ impl Render for Player {
                     cx.stop_propagation();
                 }),
             )
+            .relative()
             .child(self.sidebar(cx))
             .child(
                 div()
@@ -985,6 +1097,7 @@ impl Render for Player {
                     .child(self.main_content(window, cx))
                     .child(self.transport(cx)),
             )
+            .when(self.snow.is_some(), |v| v.child(winter::lights()))
     }
 }
 

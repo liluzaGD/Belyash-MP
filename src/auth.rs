@@ -107,6 +107,14 @@ impl Store {
         }
     }
 
+    pub fn queue_path(&self, user: i64) -> Option<PathBuf> {
+        Some(
+            self.path
+                .as_ref()?
+                .with_extension(format!("queue-{user}.json")),
+        )
+    }
+
     pub fn exists(&self) -> bool {
         self.path.as_ref().is_some_and(|path| path.is_file())
     }

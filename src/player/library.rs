@@ -302,6 +302,11 @@ impl Player {
             Some(data) if !saving => {
                 c.state = data.state;
                 c.tracks = data.tracks;
+                if c.section == Section::Mine
+                    && let Some(native) = &mut self.native
+                {
+                    native.deck.refresh_rows(&c.tracks);
+                }
                 if let Some(album) = data.album {
                     c.album = album;
                 }

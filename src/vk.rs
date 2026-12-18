@@ -81,7 +81,7 @@ fn id(v: &Value) -> Option<String> {
     Some(format!("{owner}_{audio}"))
 }
 
-fn split_id(value: &str) -> Result<(i64, i64)> {
+pub(crate) fn split_id(value: &str) -> Result<(i64, i64)> {
     let (a, b) = value.split_once('_').ok_or(Error::Invalid)?;
     let owner = a
         .parse()
@@ -650,6 +650,20 @@ impl Client {
         };
         result.focus = focus.and_then(|id| result.tracks.iter().position(|row| row.track.id == id));
         Ok(result)
+    }
+
+    pub fn queue_tracks(&self, ids: &[String]) -> Result<Vec<SearchTrack>> {
+        if ids.is_empty() || ids.len() > 50 {
+            return Err(Error::Invalid);
+        }
+        for id in ids {
+            split_id(id)?;
+        }
+        let data = self.call(
+            "audio.getById",
+            json!({"audios": ids.join(","), "extended": 1}),
+        )?;
+        Ok(self.selection(data)?.tracks)
     }
 
     fn selection(&self, data: Value) -> Result<SearchResponse> {

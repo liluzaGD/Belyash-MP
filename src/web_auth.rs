@@ -5,6 +5,7 @@ use std::fs;
 use anyhow::{Context, Result};
 use async_channel::Sender;
 use gpui::Window;
+use raw_window_handle::{HasWindowHandle, RawWindowHandle, Win32WindowHandle, WindowHandle};
 use serde_json::Value;
 use url::Url;
 use webview2_com::{
@@ -88,36 +89,30 @@ pub struct AuthView {
 }
 
 impl AuthView {
+    pub fn parent(window: &Window) -> Result<Win32WindowHandle> {
+        match HasWindowHandle::window_handle(window)
+            .map_err(|_| anyhow::anyhow!("No login window"))?
+            .as_raw()
+        {
+            RawWindowHandle::Win32(handle) => Ok(handle),
+            _ => anyhow::bail!("Expected a Win32 parent"),
+        }
+    }
+
     pub fn new(
-        window: &Window,
-        bounds: Rect,
+        parent: Win32WindowHandle,
         settings: Settings,
         events: Sender<AuthEvent>,
         profile: Option<&std::path::Path>,
     ) -> Result<Self> {
-        let profile = match profile {
+        let profile_dir = match profile {
             Some(path) => path.to_owned(),
             None => crate::theme::app_dir()?.join("WebView2"),
         };
-        Self::in_profile(window, bounds, settings, events, profile)
-    }
-
-    pub fn hidden(
-        window: &Window,
-        settings: Settings,
-        events: Sender<AuthEvent>,
-        profile: Option<&std::path::Path>,
-    ) -> Result<Self> {
-        Self::new(window, Rect::default(), settings, events, profile)
-    }
-
-    fn in_profile(
-        window: &Window,
-        bounds: Rect,
-        settings: Settings,
-        events: Sender<AuthEvent>,
-        profile_dir: std::path::PathBuf,
-    ) -> Result<Self> {
+        // SAFETY: this is the Win32 HWND just obtained from the live player
+        // on this UI thread, with no await or dispatch between lookup and use.
+        // Wry copies the HWND to create its child before pumping messages.
+        let window = unsafe { WindowHandle::borrow_raw(RawWindowHandle::Win32(parent)) };
         fs::create_dir_all(&profile_dir).context("Не удалось создать профиль WebView2.")?;
         let mut profile = WebContext::new(Some(profile_dir));
         let background = if settings.light {
@@ -127,7 +122,7 @@ impl AuthView {
         };
 
         let view = WebViewBuilder::new_with_web_context(&mut profile)
-            .with_bounds(bounds)
+            .with_bounds(Rect::default())
             .with_background_color(background)
             .with_visible(false)
             .with_focused(false)
@@ -141,7 +136,7 @@ impl AuthView {
                     NewWindowResponse::Deny
                 }
             })
-            .build_as_child(window)
+            .build_as_child(&window)
             .context("Не удалось запустить Microsoft Edge WebView2.")?;
 
         let core = view.webview();

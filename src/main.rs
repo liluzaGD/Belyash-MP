@@ -5,6 +5,8 @@ mod auth;
 #[cfg(windows)]
 mod brand;
 #[cfg(windows)]
+mod genius;
+#[cfg(windows)]
 mod media;
 #[cfg(windows)]
 mod playback;

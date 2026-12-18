@@ -18,7 +18,8 @@ pub struct Playback {
     pub repeat: Option<Repeat>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Repeat {
     None,
     Queue,
@@ -78,13 +79,13 @@ pub struct Queue {
     pub shuffled: bool,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ArtistCredit {
     pub name: String,
     pub id: String,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct QueueTrack {
     pub id: String,
     pub title: String,

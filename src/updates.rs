@@ -3,8 +3,30 @@ use serde::Deserialize;
 use std::{fs, time::Duration};
 use ureq::tls::{TlsConfig, TlsProvider};
 
+mod install;
+pub use install::{Progress, cleanup, install};
+
 pub const CURRENT: &str = env!("CARGO_PKG_VERSION");
 const SETUP: &str = "Belyash-MP-Setup.exe";
+const MAX_SETUP: u64 = 128 * 1024 * 1024;
+const USER_AGENT: &str = concat!("Belyash-MP/", env!("CARGO_PKG_VERSION"));
+
+fn github(timeout: Duration) -> ureq::Agent {
+    let config = ureq::Agent::config_builder()
+        .tls_config(
+            TlsConfig::builder()
+                .provider(TlsProvider::NativeTls)
+                .build(),
+        )
+        .https_only(true)
+        .max_redirects(0)
+        .timeout_global(Some(timeout))
+        .timeout_connect(Some(Duration::from_secs(12)))
+        .timeout_per_read(Some(Duration::from_secs(30)))
+        .http_status_as_error(false)
+        .build();
+    ureq::Agent::new_with_config(config)
+}
 
 // GitHub uses v1.0 for a .0 patch release. Cargo and Windows keep 1.0.0.
 pub fn display_version(version: &str) -> &str {
@@ -82,27 +104,14 @@ impl Repository {
     }
 
     pub fn check(&self) -> Result<Report, CheckError> {
-        let config = ureq::Agent::config_builder()
-            .tls_config(
-                TlsConfig::builder()
-                    .provider(TlsProvider::NativeTls)
-                    .build(),
-            )
-            .max_redirects(0)
-            .timeout_global(Some(Duration::from_secs(12)))
-            .http_status_as_error(false)
-            .build();
-        let agent = ureq::Agent::new_with_config(config);
+        let agent = github(Duration::from_secs(12));
         let url = format!(
             "https://api.github.com/repos/{}/releases/latest",
             self.slug()
         );
         let mut response = agent
             .get(&url)
-            .header(
-                "User-Agent",
-                concat!("Belyash-MP/", env!("CARGO_PKG_VERSION")),
-            )
+            .header("User-Agent", USER_AGENT)
             .header("Accept", "application/vnd.github+json")
             .call()
             .map_err(|_| CheckError::Network)?;
@@ -132,24 +141,32 @@ impl Repository {
         if !version.pre.is_empty() || !version.cmp_precedence(&installed).is_gt() {
             return Ok(Report::Current);
         }
-        let installer = release
-            .assets
-            .iter()
-            .any(|a| a.name == SETUP && a.state == "uploaded" && a.size > 0);
-        // Never open a URL taken from free-form release metadata.
-        let url = if installer {
-            format!(
+        let mut assets = release.assets.iter().filter(|a| a.name == SETUP);
+        let asset = assets.next().ok_or(CheckError::NotReady)?;
+        if assets.next().is_some()
+            || asset.state != "uploaded"
+            || !(1..=MAX_SETUP).contains(&asset.size)
+        {
+            return Err(CheckError::NotReady);
+        }
+        let digest = asset
+            .digest
+            .as_deref()
+            .and_then(|d| d.strip_prefix("sha256:"))
+            .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            .ok_or(CheckError::NotReady)?;
+        // Use the configured repository and parsed tag, never URLs from the release body.
+        Ok(Report::New(Package {
+            version: display_version(&version.to_string()).to_owned(),
+            url: format!(
                 "https://github.com/{}/releases/download/{tag}/{SETUP}",
                 self.slug()
-            )
-        } else {
-            format!("https://github.com/{}/releases/tag/{tag}", self.slug())
-        };
-        Ok(Report::New {
-            version: display_version(&version.to_string()).to_owned(),
-            url,
-            installer,
-        })
+            ),
+            size: asset.size,
+            digest: std::array::from_fn(|i| {
+                u8::from_str_radix(&digest[2 * i..2 * i + 2], 16).expect("validated SHA-256")
+            }),
+        }))
     }
 }
 
@@ -166,16 +183,21 @@ struct Asset {
     name: String,
     state: String,
     size: u64,
+    digest: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Package {
+    pub version: String,
+    url: String,
+    size: u64,
+    digest: [u8; 32],
 }
 
 #[derive(Debug, PartialEq)]
 pub enum Report {
     Current,
-    New {
-        version: String,
-        url: String,
-        installer: bool,
-    },
+    New(Package),
 }
 
 #[derive(Debug, PartialEq, Clone, Copy)]
@@ -184,6 +206,7 @@ pub enum CheckError {
     Limit,
     Malformed,
     NoRelease,
+    NotReady,
 }
 
 impl CheckError {
@@ -193,6 +216,7 @@ impl CheckError {
             Self::Limit => "Лимит GitHub. Повтори проверку позже",
             Self::Malformed => "Не удалось определить версию релиза",
             Self::NoRelease => "Нет открытых релизов. Возможно, репозиторий приватный",
+            Self::NotReady => "Установщик или его SHA-256 ещё недоступен. Проверь позже.",
         }
     }
 }
@@ -226,11 +250,10 @@ mod tests {
     #[ignore = "read-only connectivity check against a public GitHub repository"]
     fn public_github_api() {
         let project = Repository::parse("actions/checkout").unwrap();
-        let report = project.check().expect("public GitHub release");
-        if let Report::New { url, installer, .. } = report {
-            assert!(!installer);
-            assert!(url.starts_with("https://github.com/actions/checkout/releases/tag/"));
-        }
+        assert!(matches!(
+            project.check(),
+            Ok(Report::Current) | Err(CheckError::NotReady)
+        ));
     }
 
     #[test]
@@ -252,60 +275,72 @@ mod tests {
         }
     }
 
-    #[test]
-    fn minor_release_updates_previous_installations_once() {
-        let release = serde_json::json!({
-            "tag_name": "v1.1", "draft": false, "prerelease": false,
-            "assets": [{"name": SETUP, "state": "uploaded", "size": 1}]
-        });
-        let bytes = serde_json::to_vec(&release).unwrap();
-        assert_eq!(
-            repo().compare(&bytes, "1.0.0"),
-            Ok(Report::New {
-                version: "1.1".into(),
-                url: "https://github.com/owner/Belyash-MP/releases/download/v1.1/Belyash-MP-Setup.exe".into(),
-                installer: true,
-            })
-        );
-        for installed in ["1.1.0", "1.1.1", "1.10.0"] {
-            assert_eq!(repo().compare(&bytes, installed), Ok(Report::Current));
-        }
+    fn release() -> serde_json::Value {
+        serde_json::json!({
+            "tag_name":"v1.3", "draft":false, "prerelease":false,
+            "assets":[{"name":SETUP, "state":"uploaded", "size":12345,
+                "digest":format!("sha256:{}", "ab".repeat(32)),
+                "browser_download_url":"https://example.org/wrong"}]
+        })
     }
 
     #[test]
-    fn one_installer_is_enough_for_short_or_full_tags() {
-        let mut reply = serde_json::json!({"tag_name":"v1.0","draft":false,"prerelease":false,"assets":[
-            {"name":SETUP,"state":"uploaded","size":0,"browser_download_url":"https://example.org/wrong"}]});
-        assert_eq!(
-            repo().compare(reply.to_string().as_bytes(), "0.9.9"),
-            Ok(Report::New {
-                version: "1.0".into(),
-                url: "https://github.com/owner/Belyash-MP/releases/tag/v1.0".into(),
-                installer: false
-            })
-        );
-        reply["assets"][0]["size"] = 10.into();
-        assert_eq!(
-            repo().compare(reply.to_string().as_bytes(), "0.9.9"),
-            Ok(Report::New {
-                version: "1.0".into(),
-                url: "https://github.com/owner/Belyash-MP/releases/download/v1.0/Belyash-MP-Setup.exe".into(),
-                installer: true
-            })
-        );
-        assert_eq!(
-            repo().compare(reply.to_string().as_bytes(), "1.0.0"),
-            Ok(Report::Current)
-        );
-        reply["tag_name"] = "v1.0.1".into();
-        assert!(
-            matches!(repo().compare(reply.to_string().as_bytes(), "1.0.0"),
-            Ok(Report::New { version, installer: true, .. }) if version == "1.0.1")
-        );
+    fn stable_update_uses_only_the_configured_github_download() {
+        let mut reply = release();
+        for (tag, version) in [("v1.3", "1.3"), ("v1.3.0", "1.3"), ("1.3.1", "1.3.1")] {
+            reply["tag_name"] = tag.into();
+            let bytes = serde_json::to_vec(&reply).unwrap();
+            let Ok(Report::New(package)) = repo().compare(&bytes, "1.2.0") else {
+                panic!()
+            };
+            assert_eq!(package.version, version);
+            assert_eq!(package.size, 12345);
+            assert_eq!(package.digest, [0xab; 32]);
+            assert_eq!(
+                package.url,
+                format!("https://github.com/owner/Belyash-MP/releases/download/{tag}/{SETUP}")
+            );
+            for installed in ["1.3.1", "1.10.0"] {
+                assert_eq!(repo().compare(&bytes, installed), Ok(Report::Current));
+            }
+        }
         reply["tag_name"] = "../x".into();
         assert_eq!(
-            repo().compare(reply.to_string().as_bytes(), "0.9.9"),
+            repo().compare(reply.to_string().as_bytes(), "1.2.0"),
             Err(CheckError::Malformed)
         );
+    }
+
+    #[test]
+    fn incomplete_or_ambiguous_installer_is_never_offered() {
+        let check = |reply: serde_json::Value| {
+            assert_eq!(
+                repo().compare(reply.to_string().as_bytes(), "1.2.0"),
+                Err(CheckError::NotReady)
+            );
+        };
+        let mut empty = release();
+        empty["assets"] = serde_json::json!([]);
+        check(empty);
+        let mut multiple = release();
+        multiple["assets"]
+            .as_array_mut()
+            .unwrap()
+            .push(release()["assets"][0].clone());
+        check(multiple);
+        for (k, v) in [
+            ("size", 0.into()),
+            ("size", (MAX_SETUP + 1).into()),
+            ("state", "open".into()),
+            ("digest", serde_json::Value::Null),
+            ("digest", "sha256:abc".into()),
+            ("digest", format!("sha256:{}", "x".repeat(64)).into()),
+            ("digest", format!("sha512:{}", "a".repeat(64)).into()),
+            ("name", "other.exe".into()),
+        ] {
+            let mut bad = release();
+            bad["assets"][0][k] = v;
+            check(bad);
+        }
     }
 }

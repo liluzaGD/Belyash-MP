@@ -1,5 +1,6 @@
 // GPUI loads the application icon from resource 1.
 1 ICON "assets/belyash-mp.ico"
+2 ICON "assets/winter.ico"
 
 1 VERSIONINFO
 FILEVERSION @NUMBERS@

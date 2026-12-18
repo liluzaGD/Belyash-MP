@@ -163,9 +163,21 @@ pub(super) fn sign(plus: bool, color: u32) -> Div {
         })
 }
 
-fn volume_at(bar: Bounds<Pixels>, x: Pixels) -> f64 {
+fn slider_at(bar: Bounds<Pixels>, x: Pixels) -> f64 {
     let ratio = f32::from(x - bar.left()) / f32::from(bar.size.width).max(1.);
-    f64::from((ratio.clamp(0., 1.) * 100.).round()) / 100.
+    f64::from(ratio.clamp(0., 1.))
+}
+
+fn volume_at(bar: Bounds<Pixels>, x: Pixels) -> f64 {
+    (slider_at(bar, x) * 100.).round() / 100.
+}
+
+#[test]
+fn seek_is_precise_even_for_long_tracks_and_clamps_at_both_ends() {
+    let bar = Bounds::new(gpui::point(px(10.), px(4.)), gpui::size(px(800.), px(4.)));
+    assert_eq!(slider_at(bar, px(-10.)), 0.);
+    assert!((slider_at(bar, px(411.)) * 800. - 401.).abs() < 0.001);
+    assert_eq!(slider_at(bar, px(950.)), 1.);
 }
 
 #[test]
@@ -191,8 +203,26 @@ fn speaker(volume: f64) -> &'static str {
 }
 
 impl Player {
-    pub(super) fn drag_volume(&mut self, x: Pixels, cx: &mut Context<Self>) {
-        let Some(bar) = self.volume_drag else {
+    pub(super) fn release_slider(&mut self, x: Pixels, cx: &mut Context<Self>) {
+        self.drag_slider(x, cx);
+        if let Some(SliderDrag::Seek(_, fraction)) = self.slider_drag.take() {
+            let current = self.native.as_ref().and_then(|n| n.deck.current());
+            let shown = self.playback.track.as_ref().and_then(|t| t.id.as_ref());
+            if current.is_some_and(|r| Some(&r.track.id) == shown) && self.playback.can_seek {
+                self.playback.position = fraction * self.playback.duration;
+                self.send_control(Control::Seek(fraction));
+            }
+            cx.notify();
+        }
+    }
+
+    pub(super) fn drag_slider(&mut self, x: Pixels, cx: &mut Context<Self>) {
+        if let Some(SliderDrag::Seek(bar, value)) = &mut self.slider_drag {
+            *value = slider_at(*bar, x);
+            cx.notify();
+            return;
+        }
+        let Some(SliderDrag::Volume(bar)) = self.slider_drag else {
             return;
         };
         let level = volume_at(bar, x);
@@ -298,7 +328,11 @@ impl Player {
             None => "Перемешивание недоступно",
         };
         let (repeat, repeat_hint) = repeat_icon(playback.repeat);
-        let elapsed = clock(playback.position);
+        let position = match self.slider_drag {
+            Some(SliderDrag::Seek(_, value)) => value * playback.duration,
+            _ => playback.position,
+        };
+        let elapsed = clock(position);
         let duration = if playback.duration > 0.0 {
             clock(playback.duration).into()
         } else {
@@ -328,9 +362,8 @@ impl Player {
                     .child(
                         level_bar(
                             "seek",
-                            playback.position / playback.duration.max(0.001),
+                            position / playback.duration.max(0.001),
                             playback.can_seek,
-                            Control::Seek,
                             cx,
                         )
                         .flex_1(),
@@ -399,11 +432,26 @@ impl Player {
                     .child(
                         div()
                             .flex_1()
-                            .min_w(px(146.))
+                            .min_w(px(184.))
                             .flex()
                             .justify_end()
                             .items_center()
                             .gap(px(7.))
+                            .child(
+                                bar_icon(
+                                    "bar-lyrics",
+                                    "\u{e720}",
+                                    if self.lyrics.open {
+                                        "Закрыть текст"
+                                    } else {
+                                        "Текст песни"
+                                    },
+                                    playback.track.as_ref().map(|_| Action::ToggleLyrics),
+                                    self.lyrics.open,
+                                    cx,
+                                )
+                                .size(px(32.)),
+                            )
                             .children(playback.volume.map(|_| {
                                 bar_icon(
                                     "mute",
@@ -420,14 +468,8 @@ impl Player {
                                 .size(px(32.))
                             }))
                             .child(
-                                level_bar(
-                                    "volume",
-                                    volume,
-                                    playback.volume.is_some(),
-                                    Control::Volume,
-                                    cx,
-                                )
-                                .w(px(66.)),
+                                level_bar("volume", volume, playback.volume.is_some(), cx)
+                                    .w(px(66.)),
                             )
                             .child(
                                 div()
@@ -499,7 +541,6 @@ fn level_bar(
     id: &'static str,
     value: f64,
     enabled: bool,
-    action: fn(f64) -> Control,
     cx: &Context<Player>,
 ) -> gpui::Stateful<Div> {
     let colors = crate::theme::palette(cx);
@@ -530,7 +571,7 @@ fn level_bar(
                         .rounded_full()
                         .bg(rgb(colors.mark)),
                 )
-                .when(volume && enabled, |el| {
+                .when(enabled, |el| {
                     el.child(
                         div()
                             .absolute()
@@ -547,21 +588,15 @@ fn level_bar(
         .when(enabled, |element| {
             element.cursor_pointer().on_mouse_down(
                 gpui::MouseButton::Left,
-                cx.listener(move |player, event: &gpui::MouseDownEvent, window, cx| {
+                cx.listener(move |player, event: &gpui::MouseDownEvent, _, cx| {
                     let bar = bounds.get();
-                    let width = f32::from(bar.size.width);
-                    if width > 0. {
-                        if volume {
-                            player.volume_drag = Some(bar);
-                            player.drag_volume(event.position.x, cx);
-                            return;
-                        }
-                        let fraction = f32::from(event.position.x - bar.origin.x) / width;
-                        player.act(
-                            Action::Playback(action(f64::from(fraction).clamp(0., 1.))),
-                            window,
-                            cx,
-                        );
+                    if bar.size.width > px(0.) {
+                        player.slider_drag = Some(if volume {
+                            SliderDrag::Volume(bar)
+                        } else {
+                            SliderDrag::Seek(bar, value)
+                        });
+                        player.drag_slider(event.position.x, cx);
                     }
                 }),
             )

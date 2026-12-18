@@ -1,6 +1,7 @@
 fn main() {
     println!("cargo:rerun-if-changed=assets/belyash-mp.rc");
     println!("cargo:rerun-if-changed=assets/belyash-mp.ico");
+    println!("cargo:rerun-if-changed=assets/winter.ico");
     println!("cargo:rerun-if-changed=Cargo.toml");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         let version = env!("CARGO_PKG_VERSION");
@@ -10,7 +11,8 @@ fn main() {
             env!("CARGO_PKG_VERSION_PATCH"),
             "0",
         ];
-        let resource = include_str!("assets/belyash-mp.rc")
+        let resource = std::fs::read_to_string("assets/belyash-mp.rc")
+            .expect("read Belyash MP Windows resources")
             .replace("@NUMBERS@", &components.join(","))
             .replace("@VERSION@", version);
         let path =

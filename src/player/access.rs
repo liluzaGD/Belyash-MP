@@ -31,6 +31,10 @@ pub(super) enum ClearKind {
 }
 
 impl Player {
+    fn login_top(&self) -> f32 {
+        LOGIN_TOP + if self.snow.is_some() { 27. } else { 0. }
+    }
+
     pub(super) fn restore_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let store = self.store.clone();
         self.sign_in(window, cx, move || Client::restore(store));
@@ -66,19 +70,60 @@ impl Player {
         }
     }
 
-    fn start_login(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    // WebView2 creates its controller in a nested Windows message loop. While
+    // that runs, timers and UI callbacks must be able to access GPUI normally.
+    // Keep creation on the UI thread, outside any entity/window update.
+    fn create_webview(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        ready: impl FnOnce(
+            &mut Player,
+            Result<AuthView>,
+            async_channel::Receiver<AuthEvent>,
+            &mut Window,
+            &mut Context<Self>,
+        ) + 'static,
+    ) {
         self.generation += 1;
+        let generation = self.generation;
+        let settings = self.preferences;
+        let profile = self.profile.clone();
+        cx.notify();
+        cx.spawn_in(window, async move |entity, cx| {
+            let Ok(Some(parent)) = entity.update_in(cx, |p, w, _| {
+                (p.generation == generation).then(|| AuthView::parent(w))
+            }) else {
+                return;
+            };
+            let (sender, receiver) = async_channel::unbounded();
+            let view = parent
+                .and_then(|parent| AuthView::new(parent, settings, sender, profile.as_deref()));
+            let _ = entity.update_in(cx, |p, window, cx| {
+                if p.generation == generation {
+                    ready(p, view, receiver, window, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn start_login(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.login_error = None;
         self.settings.logout = Logout::Idle;
-        let (sender, receiver) = async_channel::unbounded();
-        let bounds = crate::web_auth::bounds(window, LOGIN_TOP, LOGIN_BOTTOM, 560., 720.);
-        let view = match AuthView::new(
-            window,
-            bounds,
-            self.preferences,
-            sender,
-            self.profile.as_deref(),
-        ) {
+        self.access = Access::Authorizing;
+        self.create_webview(window, cx, Self::open_login);
+    }
+
+    fn open_login(
+        &mut self,
+        view: Result<AuthView>,
+        receiver: async_channel::Receiver<AuthEvent>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let bounds = crate::web_auth::bounds(window, self.login_top(), LOGIN_BOTTOM, 560., 720.);
+        let view = match view {
             Ok(view) => view,
             Err(_) => {
                 self.access = Access::Guest;
@@ -98,7 +143,6 @@ impl Player {
             return;
         }
         self.login_view = Some(view);
-        self.access = Access::Authorizing;
         let generation = self.generation;
         cx.notify();
 
@@ -246,7 +290,8 @@ impl Player {
         if self.access == Access::Authorizing
             && let Some(view) = &self.login_view
         {
-            let bounds = crate::web_auth::bounds(window, LOGIN_TOP, LOGIN_BOTTOM, 560., 720.);
+            let bounds =
+                crate::web_auth::bounds(window, self.login_top(), LOGIN_BOTTOM, 560., 720.);
             let _ = view.set_bounds(bounds);
         }
     }
@@ -257,11 +302,22 @@ impl Player {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.generation += 1;
+        self.settings.logout = Logout::Clearing;
+        self.create_webview(window, cx, move |p, view, receiver, window, cx| {
+            p.clear_profile(kind, view, receiver, window, cx);
+        });
+    }
+
+    fn clear_profile(
+        &mut self,
+        kind: ClearKind,
+        view: Result<AuthView>,
+        receiver: async_channel::Receiver<AuthEvent>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let generation = self.generation;
-        let (sender, receiver) = async_channel::unbounded();
-        let view = match AuthView::hidden(window, self.preferences, sender, self.profile.as_deref())
-        {
+        let view = match view {
             Ok(view) => view,
             Err(_) => {
                 self.profile_clear_failed(kind, window, cx);
@@ -274,8 +330,6 @@ impl Player {
             return;
         }
         self.login_view = Some(view);
-        self.settings.logout = Logout::Clearing;
-        cx.notify();
         cx.spawn_in(window, async move |entity, cx| {
             while let Ok(event) = receiver.recv().await {
                 let AuthEvent::Cleared(ok) = event else {
@@ -350,6 +404,7 @@ impl Player {
         if self.access == Access::Authorizing {
             return div()
                 .size_full()
+                .relative()
                 .flex()
                 .flex_col()
                 .bg(linear_gradient(
@@ -375,7 +430,8 @@ impl Player {
                         .flex()
                         .items_center()
                         .flex_none()
-                        .h(px(LOGIN_TOP))
+                        .h(px(self.login_top()))
+                        .pt(px(self.login_top() - LOGIN_TOP))
                         .px(px(23.))
                         .child(div().w(px(180.)).flex().child(button(
                             "cancel-login",
@@ -391,7 +447,7 @@ impl Player {
                                 .items_center()
                                 .justify_center()
                                 .gap(px(10.))
-                                .child(logo(34.))
+                                .child(self.app_logo(34.))
                                 .child(
                                     div()
                                         .font_weight(FontWeight::SEMIBOLD)
@@ -409,7 +465,8 @@ impl Player {
                                 .child("Официальная форма VK"),
                         ),
                 )
-                .child(div().flex_1().min_h(px(0.)));
+                .child(div().flex_1().min_h(px(0.)))
+                .when(self.snow.is_some(), |v| v.child(winter::lights()));
         }
 
         let guest = self.access == Access::Guest;
@@ -438,7 +495,7 @@ impl Player {
             .bg(rgb(c.panel))
             .border_1()
             .border_color(rgb(c.stroke))
-            .child(logo(60.))
+            .child(self.app_logo(60.))
             .child(
                 div()
                     .text_size(px(24.))
@@ -462,7 +519,7 @@ impl Player {
                 )
             });
 
-        if guest && !clearing {
+        if guest && !clearing && !self.updates.busy() {
             card = card
                 .child(action("login", "Войти через VK", Login, true).w_full())
                 .child(
@@ -484,6 +541,15 @@ impl Player {
                 );
             }
         }
+        if guest && !clearing {
+            card = card.children(self.update_prompt(cx));
+        }
+        #[cfg(test)]
+        let card = card.on_children_prepainted(|bounds, _, _| {
+            if let Some(b) = bounds.get(3) {
+                TEST_LOGIN_CENTER.with(|point| point.set(Some(b.center())));
+            }
+        });
         div()
             .flex()
             .flex_col()
@@ -499,6 +565,136 @@ impl Player {
             .font_family("Segoe UI")
             .text_size(px(14.))
             .track_focus(&self.focus)
+            .relative()
+            .overflow_hidden()
+            .when_some(self.snow.as_ref(), |v, snow| {
+                v.child(snow.clone()).child(winter::lights())
+            })
             .child(card)
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_LOGIN_CENTER: Cell<Option<gpui::Point<Pixels>>> = const { Cell::new(None) };
+}
+#[cfg(test)]
+#[test]
+#[ignore = "opens and cancels the VK login view twice using an empty, isolated WebView2 profile"]
+fn login_open_cancel_reopen() {
+    // Go through the actual Win32 mouse-up handler: a direct call to act()
+    // would bypass the nested message loop that originally triggered the crash.
+    fn post_login_click(window: &Window, pt: gpui::Point<Pixels>) {
+        use windows::Win32::{
+            Foundation::{HWND, LPARAM, WPARAM},
+            UI::WindowsAndMessaging::{PostMessageW, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE},
+        };
+        let target = HWND(AuthView::parent(window).unwrap().hwnd.get() as _);
+        let x = (f32::from(pt.x) * window.scale_factor()).round() as isize;
+        let y = (f32::from(pt.y) * window.scale_factor()).round() as isize;
+        for (event, key) in [(WM_MOUSEMOVE, 0), (WM_LBUTTONDOWN, 1), (WM_LBUTTONUP, 0)] {
+            unsafe { PostMessageW(Some(target), event, WPARAM(key), LPARAM((y << 16) | x)) }
+                .unwrap();
+        }
+    }
+
+    let dir = std::env::temp_dir().join(format!("belyash-signin-{:016x}", fastrand::u64(..)));
+    std::fs::create_dir(&dir).unwrap();
+    let store = crate::auth::Store::at(dir.join("session.bin"));
+    let profile = dir.join("WebView2");
+    let success = Rc::new(Cell::new(false));
+    let passed = success.clone();
+    gpui_platform::application()
+        .with_quit_mode(QuitMode::LastWindowClosed)
+        .run(move |cx| {
+            let opening = cx.open_window(
+                WindowOptions {
+                    show: true,
+                    focus: false,
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                        None,
+                        size(px(1000.), px(670.)),
+                        cx,
+                    ))),
+                    titlebar: Some(TitlebarOptions {
+                        title: Some("Belyash · Login Test".into()),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                move |window, cx| {
+                    cx.new(|cx| {
+                        let mut player = Player::with_store(window, cx, store);
+                        player.profile = Some(profile);
+                        player
+                    })
+                },
+            );
+            let timer = cx.background_executor().clone();
+            cx.spawn(async move |cx| {
+                let handle = opening.await.unwrap();
+                cx.update(|cx| cx.activate(true));
+                let _ = handle.update(cx, |_, w, cx| {
+                    w.activate_window();
+                    cx.notify();
+                });
+                timer.timer(Duration::from_millis(850)).await;
+                let mut opens = 0;
+                let mut waiting = false;
+                for _ in 0..80 {
+                    timer.timer(Duration::from_millis(120)).await;
+                    let Ok(stop) = handle.update(cx, |p, w, cx| {
+                        if !waiting && p.access == Access::Guest {
+                            if p.snow.is_none() {
+                                // Exercise the animated login screen in every season.
+                                p.snow = Some(cx.new(|_| winter::Snow::new()));
+                                cx.notify();
+                                return false;
+                            }
+                            let Some(pt) = TEST_LOGIN_CENTER.with(Cell::take) else {
+                                return false;
+                            };
+                            post_login_click(w, pt);
+                            waiting = true;
+                        } else if waiting
+                            && p.access == Access::Authorizing
+                            && p.login_view.is_some()
+                        {
+                            p.layout_login(w);
+                            p.act(Action::Access(AccessAction::Cancel), w, cx);
+                            if p.access != Access::Guest || p.login_view.is_some() {
+                                return true;
+                            }
+                            opens += 1;
+                            waiting = false;
+                            if opens == 2 {
+                                passed.set(true);
+                                return true;
+                            }
+                        } else if waiting && p.access == Access::Guest && p.login_error.is_some() {
+                            eprintln!("Login view returned an error");
+                            return true;
+                        }
+                        false
+                    }) else {
+                        break;
+                    };
+                    if stop {
+                        break;
+                    }
+                }
+                let _ = handle.update(cx, |_, w, _| w.remove_window());
+            })
+            .detach();
+        });
+    for _ in 0..40 {
+        if std::fs::remove_dir_all(&dir).is_ok() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(
+        success.get(),
+        "could not open and close a second login view"
+    );
 }

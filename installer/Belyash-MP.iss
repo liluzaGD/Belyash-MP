@@ -99,6 +99,69 @@ Source: "{code:DownloadUrl}"; DestDir: "{app}"; DestName: "{#Payload}"; External
 #endif
 
 [Code]
+// In-app updates use the same installer as manual installs. Acknowledge only
+// after prerequisites pass, then wait on the original process, never a timer.
+var
+  RelaunchPlayer, UpdateCompleted: Boolean;
+
+function OpenProcess(Access: Cardinal; Inherit: Boolean; PID: Cardinal): THandle;
+  external 'OpenProcess@kernel32.dll stdcall';
+function QueryFullProcessImageName(Process: THandle; Flags: Cardinal; Name: String; var Count: Cardinal): Boolean;
+  external 'QueryFullProcessImageNameW@kernel32.dll stdcall';
+function WaitForSingleObject(Process: THandle; Milliseconds: Cardinal): Cardinal;
+  external 'WaitForSingleObject@kernel32.dll stdcall';
+function CloseHandle(Handle: THandle): Boolean;
+  external 'CloseHandle@kernel32.dll stdcall';
+
+function WaitForPlayer: String;
+var
+  PID: Integer;
+  Process: THandle;
+  Count: Cardinal;
+  Name, Requested: String;
+begin
+  Result := '';
+  Requested := ExpandConstant('{param:BELYASHUPDATE|}');
+  if Requested = '' then Exit;
+  Result := 'Не удалось подготовить плеер к обновлению.';
+  PID := StrToIntDef(Requested, 0);
+  if (PID <= 0) or not WizardSilent then Exit;
+  Process := OpenProcess($00101000, False, PID); // SYNCHRONIZE | QUERY_LIMITED_INFORMATION
+  if Process = 0 then Exit;
+  try
+    Count := 32768;
+    SetLength(Name, Count);
+    if not QueryFullProcessImageName(Process, 0, Name, Count) then Exit;
+    SetLength(Name, Count);
+    if CompareText(Name, ExpandConstant('{app}\Belyash MP.exe')) <> 0 then Exit;
+    if not SaveStringToFile(ExpandConstant('{src}\belyash.ready'), '1', False) then Exit;
+    if WaitForSingleObject(Process, 90000) <> 0 then Exit;
+    RelaunchPlayer := True;
+    Result := '';
+  finally
+    CloseHandle(Process);
+  end;
+end;
+
+<event('CurStepChanged')>
+procedure TrackUpdate(CurStep: TSetupStep);
+begin
+  if CurStep = ssDone then UpdateCompleted := True;
+end;
+
+procedure DeinitializeSetup;
+var
+  Flag: String;
+  ExitCode: Integer;
+begin
+  if not RelaunchPlayer then Exit;
+  if UpdateCompleted then Flag := '--belyash-updated'
+  else Flag := '--belyash-update-failed';
+  if not Exec(ExpandConstant('{app}\Belyash MP.exe'), Flag, ExpandConstant('{app}'),
+              SW_SHOWNORMAL, ewNoWait, ExitCode) then
+    MsgBox('Не удалось запустить Belyash MP. Открой плеер через меню «Пуск».', mbError, MB_OK);
+end;
+
 #ifndef BundleDir
 #ifndef SmokeTest
 #ifndef Repository
@@ -182,7 +245,7 @@ begin
     and (Version <> '') and (Version <> '0.0.0.0');
 end;
 
-function PrepareToInstall(var NeedsRestart: Boolean): String;
+function CheckRuntime: String;
 var
   ExitCode: Integer;
 begin
@@ -195,3 +258,12 @@ begin
     if HasWebView2 then Result := '';
 end;
 #endif
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+begin
+#ifndef SmokeTest
+  Result := CheckRuntime;
+  if Result <> '' then Exit;
+#endif
+  Result := WaitForPlayer;
+end;

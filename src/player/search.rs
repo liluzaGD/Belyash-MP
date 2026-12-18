@@ -323,6 +323,7 @@ impl Player {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.lyrics.close();
         if self.page == Page::Search
             && artist_id.is_none()
             && self

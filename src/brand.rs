@@ -50,7 +50,7 @@ fn handle(window: &Window) -> Option<HWND> {
     }
 }
 
-pub fn install_icons(window: &Window) {
+pub fn install_icons(window: &Window, winter: bool) {
     let Some(hwnd) = handle(window) else {
         return;
     };
@@ -65,7 +65,7 @@ pub fn install_icons(window: &Window) {
             let size = GetSystemMetricsForDpi(metric, dpi);
             if let Ok(icon) = LoadImageW(
                 Some(module.into()),
-                PCWSTR(1 as _),
+                PCWSTR(if winter { 2 as _ } else { 1 as _ }),
                 IMAGE_ICON,
                 size,
                 size,
@@ -147,21 +147,27 @@ mod tests {
                     let handle = opening.await.unwrap();
                     handle
                         .update(cx, |_, window, _| {
-                            super::install_icons(window);
                             let hwnd = super::handle(window).unwrap();
                             let mut ok = true;
-                            for kind in [ICON_SMALL, ICON_BIG] {
-                                let icon = unsafe {
+                            let icons = |winter| {
+                                super::install_icons(window, winter);
+                                [ICON_SMALL, ICON_BIG].map(|kind| unsafe {
                                     SendMessageW(
                                         hwnd,
                                         WM_GETICON,
                                         Some(WPARAM(kind as usize)),
                                         None,
                                     )
-                                };
-                                ok &= icon.0 != 0;
-                                eprintln!("Windows icon {kind} available: {}", icon.0 != 0);
+                                    .0
+                                })
+                            };
+                            let regular = icons(false);
+                            let festive = icons(true);
+                            for i in 0..2 {
+                                ok &=
+                                    regular[i] != 0 && festive[i] != 0 && regular[i] != festive[i];
                             }
+                            ok &= icons(false) == regular;
                             for light in [true, false] {
                                 let settings = Settings {
                                     light,

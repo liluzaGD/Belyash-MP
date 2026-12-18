@@ -3,6 +3,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use crate::playback::Repeat;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
@@ -22,6 +23,9 @@ pub const SWATCHES: [(u32, &str); 8] = [
 pub struct Settings {
     pub light: bool,
     pub accent: u32,
+    pub winter: bool,
+    pub shuffle: bool,
+    pub repeat: Repeat,
 }
 
 impl Default for Settings {
@@ -29,6 +33,9 @@ impl Default for Settings {
         Self {
             light: false,
             accent: SWATCHES[0].0,
+            winter: true,
+            shuffle: false,
+            repeat: Repeat::None,
         }
     }
 }
@@ -214,7 +221,12 @@ mod tests {
                 .into_iter()
                 .chain([0, 0xffffff, 0x101116, 0x777777, 0xf5f6fa])
             {
-                let p = Settings { light, accent }.palette();
+                let p = Settings {
+                    light,
+                    accent,
+                    ..Default::default()
+                }
+                .palette();
                 assert!(contrast(p.mark, p.panel) > 4.5);
                 assert!(contrast(p.mark, p.background) > 4.5);
                 assert!(contrast(p.ink, p.accent) > 4.5);
@@ -222,12 +234,23 @@ mod tests {
         }
     }
     #[test]
+    fn existing_settings_keep_colors_and_enable_the_winter_calendar() {
+        let prefs: Settings = serde_json::from_str(r#"{"light":true,"accent":123456}"#).unwrap();
+        assert!(prefs.light && prefs.winter && !prefs.shuffle);
+        assert_eq!(prefs.accent, 123456);
+        assert_eq!(prefs.repeat, Repeat::None);
+    }
+
+    #[test]
     fn settings_roundtrip() {
         let dir = env::temp_dir().join(format!("belyash-mp-prefs-test-{}", std::process::id()));
         Settings::default().write_to(&dir).unwrap();
         let prefs = Settings {
             light: true,
             accent: 0x165ca1,
+            winter: false,
+            shuffle: true,
+            repeat: Repeat::Audio,
         };
         prefs.write_to(&dir).unwrap();
         let path = dir.join("settings.json");

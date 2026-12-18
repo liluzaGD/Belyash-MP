@@ -16,6 +16,7 @@ pub(super) enum Logout {
 #[derive(Clone, Copy)]
 pub(super) enum Preference {
     Light(bool),
+    Winter(bool),
     Accent(u32),
     Custom,
     AskLogout,
@@ -48,6 +49,10 @@ impl SettingsView {
 }
 
 impl Player {
+    pub(super) fn save_preferences(&mut self) {
+        self.settings.save_failed = self.preferences.save().is_err();
+    }
+
     pub(super) fn change_preference(
         &mut self,
         change: Preference,
@@ -59,6 +64,10 @@ impl Player {
         }
         match change {
             Preference::Light(light) => self.preferences.light = light,
+            Preference::Winter(enabled) => {
+                self.preferences.winter = enabled;
+                self.refresh_winter(window, cx);
+            }
             Preference::Accent(color) => self.preferences.accent = color,
             Preference::Custom => {
                 let Some(value) = parse_hex(&self.settings.color.read(cx).text) else {
@@ -99,7 +108,7 @@ impl Player {
         if matches!(change, Preference::Light(_)) {
             brand::update_caption(window, self.preferences);
         }
-        self.settings.save_failed = self.preferences.save().is_err();
+        self.save_preferences();
         cx.refresh_windows();
     }
 
@@ -113,6 +122,7 @@ impl Player {
         // profile that stores the official VK login cookies.
         self.generation += 1;
         self.native = None;
+        self.lyrics = Default::default();
         self.playback = Playback::default();
         self.cover_task = None;
         self.cover = None;
@@ -130,11 +140,12 @@ impl Player {
         self.access = Access::Guest;
         self.page = Page::NowPlaying;
         self.native = None;
+        self.lyrics = Default::default();
         self.playback = Playback::default();
         self.cover_task = None;
         self.cover = None;
         self.last_volume = 0.75;
-        self.volume_drag = None;
+        self.slider_drag = None;
         self.remove_confirmation = None;
         self.queue = None;
         self.queue_failed = false;
@@ -207,6 +218,43 @@ impl Player {
             .bg(rgb(c.background))
             .child(toggle("dark", "Тёмная", false))
             .child(toggle("light", "Светлая", true));
+        let winter = div()
+            .id("winter-event")
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(10.))
+            .cursor_pointer()
+            .text_size(px(13.))
+            .text_color(rgb(c.muted))
+            .child(if prefs.winter {
+                "Авто"
+            } else {
+                "Выкл."
+            })
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .when(prefs.winter, |switch| switch.justify_end())
+                    .w(px(46.))
+                    .h(px(26.))
+                    .p(px(3.))
+                    .rounded_full()
+                    .bg(rgb(if prefs.winter { c.accent } else { c.stroke }))
+                    .child(div().rounded_full().size(px(20.)).bg(rgb(if prefs.winter {
+                        c.ink
+                    } else {
+                        c.muted
+                    }))),
+            )
+            .on_click(cx.listener(move |player, _, window, cx| {
+                player.act(
+                    Action::Preference(Preference::Winter(!prefs.winter)),
+                    window,
+                    cx,
+                );
+            }));
         let swatches = div()
             .flex()
             .gap(px(6.))
@@ -387,6 +435,15 @@ impl Player {
                                         ),
                                 )
                                 .child(field),
+                        )
+                        .child(divider())
+                        .child(
+                            row()
+                                .child(label(
+                                    "Зимнее оформление",
+                                    "С 15 декабря по 15 января включительно".into(),
+                                ))
+                                .child(winter),
                         ),
                 )
                 .child(card().child(self.update_settings(window, cx)))
