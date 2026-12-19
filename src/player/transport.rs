@@ -103,8 +103,8 @@ fn bar_icon(
 ) -> Animated {
     let colors = palette(cx);
     let color = match icon {
+        Icon::Saved => colors.mark,
         _ if action.is_none() => colors.disabled,
-        Icon::Saved => colors.success,
         Icon::Add | Icon::Restore => colors.mark,
         _ if active => colors.mark,
         _ => colors.muted,
@@ -174,13 +174,27 @@ fn speaker(volume: f64) -> Icon {
 }
 
 impl Player {
+    // Save once per drag, including if focus is lost before mouse-up.
+    pub(super) fn finish_drag(&mut self) -> Option<SliderDrag> {
+        let drag = self.slider_drag.take();
+        if matches!(drag, Some(SliderDrag::Volume(_)))
+            && let Some(level) = self.playback.volume
+        {
+            let previous = self.preferences;
+            self.preferences.remember_volume(level);
+            if previous != self.preferences {
+                self.save_preferences();
+            }
+        }
+        drag
+    }
+
     pub(super) fn release_slider(&mut self, x: Pixels, cx: &mut Context<Self>) {
         self.drag_slider(x, cx);
-        if let Some(SliderDrag::Seek(_, fraction)) = self.slider_drag.take() {
+        if let Some(SliderDrag::Seek(_, fraction)) = self.finish_drag() {
             let current = self.native.as_ref().and_then(|n| n.deck.current());
             let shown = self.playback.track.as_ref().and_then(|t| t.id.as_ref());
             if current.is_some_and(|r| Some(&r.track.id) == shown) && self.playback.can_seek {
-                self.playback.position = fraction * self.playback.duration;
                 self.send_control(Control::Seek(fraction));
             }
             cx.notify();
@@ -198,9 +212,6 @@ impl Player {
         };
         let level = volume_at(bar, x);
         if self.playback.volume != Some(level) {
-            if level > 0. {
-                self.last_volume = level;
-            }
             self.playback.volume = Some(level);
             self.send_control(Control::Volume(level));
             cx.notify();
@@ -313,6 +324,13 @@ impl Player {
             .child(bar_icon("bar-library", icon, hint, action, false, cx))
     }
 
+    pub(super) fn display_position(&self) -> f64 {
+        match self.slider_drag {
+            Some(SliderDrag::Seek(_, value)) => value * self.playback.duration,
+            _ => self.playback.position,
+        }
+    }
+
     pub(super) fn transport(&self, cx: &Context<Self>) -> Div {
         let colors = crate::theme::palette(cx);
         let playback = &self.playback;
@@ -322,10 +340,7 @@ impl Player {
             None => "Перемешивание недоступно",
         };
         let (repeat, repeat_hint) = repeat_icon(playback.repeat);
-        let position = match self.slider_drag {
-            Some(SliderDrag::Seek(_, value)) => value * playback.duration,
-            _ => playback.position,
-        };
+        let position = self.display_position();
         let elapsed = clock(position);
         let duration = if playback.duration > 0.0 {
             clock(playback.duration).into()

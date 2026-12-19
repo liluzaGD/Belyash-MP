@@ -5,7 +5,7 @@ mod auth;
 #[cfg(windows)]
 mod brand;
 #[cfg(windows)]
-mod genius;
+mod lrclib;
 #[cfg(windows)]
 mod media;
 #[cfg(windows)]

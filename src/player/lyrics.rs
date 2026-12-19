@@ -1,8 +1,5 @@
 use super::*;
-use crate::{
-    genius::{Genius, Query},
-    web_auth::AuthView,
-};
+use crate::lrclib::{Lyrics as Text, Query};
 
 #[derive(Default)]
 pub(super) struct Lyrics {
@@ -19,11 +16,13 @@ enum State {
     #[default]
     Loading,
     Ready(Vec<Verse>),
+    Instrumental,
     Missing,
     Failed,
 }
 
 struct Verse {
+    timing: Option<(u32, u32)>,
     heading: bool,
     text: SharedString,
 }
@@ -37,6 +36,7 @@ fn verses(text: &str) -> Vec<Verse> {
         if heading || line.is_empty() {
             if !lines.is_empty() {
                 result.push(Verse {
+                    timing: None,
                     heading: false,
                     text: lines.join("\n").into(),
                 });
@@ -44,6 +44,7 @@ fn verses(text: &str) -> Vec<Verse> {
             }
             if heading {
                 result.push(Verse {
+                    timing: None,
                     heading: true,
                     text: line[1..line.len() - 1].to_owned().into(),
                 });
@@ -55,7 +56,72 @@ fn verses(text: &str) -> Vec<Verse> {
     result
 }
 
+impl State {
+    fn from_text(text: Text) -> Self {
+        match text {
+            Text::Synced(cues) => Self::Ready(
+                cues.into_iter()
+                    .map(|cue| Verse {
+                        timing: Some((cue.start_ms, cue.end_ms)),
+                        heading: false,
+                        text: cue.text.into(),
+                    })
+                    .collect(),
+            ),
+            Text::Plain(text) => Self::Ready(verses(&text)),
+            Text::Instrumental => Self::Instrumental,
+        }
+    }
+
+    fn synced(&self) -> bool {
+        matches!(self, Self::Ready(lines) if lines.first().is_some_and(|line| line.timing.is_some()))
+    }
+
+    // Always use the media position, even on pause, drag, repeat and backward seeks.
+    // In a break, keep the last line in view without highlighting it.
+    fn cursor(&self, position: f64) -> Option<(usize, bool)> {
+        let Self::Ready(lines) = self else {
+            return None;
+        };
+        if !self.synced() {
+            return None;
+        }
+        let ms = (position * 1000.).round() as u32;
+        let next = lines.partition_point(|line| line.timing.is_some_and(|(start, _)| start <= ms));
+        let index = next.saturating_sub(1);
+        let active = next > 0 && lines[index].timing.is_some_and(|(_, end)| ms < end);
+        Some((index, active))
+    }
+}
+
 impl Lyrics {
+    // Sample the real playback clock at the next line or break when it is
+    // closer than the normal polling interval. Never advance on a timer alone.
+    pub fn poll_delay(&self, playback: &Playback) -> Duration {
+        const NORMAL: Duration = Duration::from_millis(250);
+        if !self.open || !playback.playing || !self.state.synced() {
+            return NORMAL;
+        }
+        let State::Ready(lines) = &self.state else {
+            return NORMAL;
+        };
+        let ms = (playback.position * 1000.).round() as u32;
+        let i = lines.partition_point(|v| v.timing.is_some_and(|(_, end)| end <= ms));
+        let Some((start, end)) = lines.get(i).and_then(|v| v.timing) else {
+            return NORMAL;
+        };
+        let boundary = if ms < start { start } else { end };
+        Duration::from_millis(u64::from((boundary - ms).max(16))).min(NORMAL)
+    }
+
+    pub fn detached(&self) -> bool {
+        self.state.synced() && self.scroll.manual()
+    }
+
+    pub fn follow(&self) {
+        self.scroll.resume();
+    }
+
     pub fn scroll_key(&self, key: &str, window: &mut Window, cx: &App) -> bool {
         let page = self.scroll.bounds().size.height * 0.85;
         let delta = match key {
@@ -67,7 +133,7 @@ impl Lyrics {
             "end" => -self.scroll.max_offset().y - self.scroll.destination(),
             _ => return false,
         };
-        if delta != px(0.) {
+        if delta != px(0.) && self.scroll.max_offset().y > px(0.) {
             self.scroll.by(delta, window, cx);
         }
         true
@@ -91,7 +157,8 @@ impl Player {
             self.lyrics.previous_focus = window.focused(cx);
             window.focus(&self.focus, cx);
             self.lyrics.open = true;
-            if !matches!(self.lyrics.state, State::Ready(_)) {
+            self.lyrics.follow();
+            if !matches!(self.lyrics.state, State::Ready(_) | State::Instrumental) {
                 self.load_lyrics(window, cx);
             }
         }
@@ -105,6 +172,7 @@ impl Player {
         let query = Query {
             title: track.title.trim().chars().take(240).collect(),
             artist: track.artist.trim().chars().take(240).collect(),
+            duration: self.playback.duration.round() as u32,
         };
         self.lyrics.task = None;
         self.lyrics.query = Some(query.clone());
@@ -116,39 +184,25 @@ impl Player {
         self.lyrics.state = State::Loading;
         let generation = self.generation;
         let timer = cx.background_executor().clone();
-        let dir = self
-            .profile
-            .clone()
-            .or_else(|| crate::theme::app_dir().ok())
-            .map(|p| p.join("Genius"));
         self.lyrics.task = Some(cx.spawn_in(window, async move |entity, cx| {
-            // Like VK login, WebView2 creation pumps messages. Never create it
-            // inside an entity/window update, or borrow the player across it.
-            timer.timer(Duration::from_millis(180)).await;
-            let current = |p: &Player| {
-                p.generation == generation
+            // Debounce quick skips. The network request and LRC parsing stay off the UI thread.
+            timer.timer(Duration::from_millis(320)).await;
+            let request = query.clone();
+            let result = timer.spawn(async move { request.load() }).await;
+            #[cfg(test)]
+            if let Err(error) = &result {
+                eprintln!("LRCLIB request failed: {error:#}");
+            }
+            let _ = entity.update_in(cx, |p, _, cx| {
+                if p.generation == generation
                     && p.lyrics.open
                     && p.lyrics.query.as_ref() == Some(&query)
-            };
-            let Ok(Some(parent)) =
-                entity.update_in(cx, |p, w, _| current(p).then(|| AuthView::parent(w)))
-            else {
-                return;
-            };
-            let web = parent.and_then(|parent| {
-                let dir = dir.ok_or_else(|| anyhow::anyhow!("No local data folder"))?;
-                Genius::new(parent, &dir)
-            });
-            let state = match web {
-                Ok(web) => match web.load(&query, &timer).await {
-                    Ok(Some(text)) => State::Ready(verses(&text)),
-                    Ok(None) => State::Missing,
-                    Err(_) => State::Failed,
-                },
-                Err(_) => State::Failed,
-            };
-            let _ = entity.update_in(cx, |p, _, cx| {
-                if current(p) {
+                {
+                    let state = match result {
+                        Ok(Some(text)) => State::from_text(text),
+                        Ok(None) => State::Missing,
+                        Err(_) => State::Failed,
+                    };
                     p.lyrics.state = state;
                     cx.notify();
                 }
@@ -199,10 +253,28 @@ impl Player {
                     .text_size(type_size::META)
                     .text_color(rgb(colors.mark))
                     .child(Icon::Lyrics.render(17., colors.mark))
-                    .child("Genius"),
+                    .child("LRCLIB"),
+            )
+            .when(
+                matches!(self.lyrics.state, State::Ready(_)) && !self.lyrics.state.synced(),
+                |el| {
+                    el.child(
+                        div()
+                            .text_size(type_size::META)
+                            .text_color(rgb(colors.muted))
+                            .child("Без таймкодов"),
+                    )
+                },
             );
         let mut body = div().flex().flex_1().min_w(px(0.)).h_full();
         if let State::Ready(verses) = &self.lyrics.state {
+            let cursor = self.lyrics.state.cursor(self.display_position());
+            if let Some((index, _)) = cursor {
+                let scroll = self.lyrics.scroll.clone();
+                body = body.on_children_prepainted(move |_, w, cx| scroll.follow(index, w, cx));
+            }
+            let duration = self.playback.duration;
+            let can_seek = self.playback.can_seek && duration > 0.;
             body = body.child(
                 div()
                     .id("lyrics-scroll")
@@ -216,6 +288,44 @@ impl Player {
                     .pr(px(10.))
                     .children(verses.iter().enumerate().map(|(i, v)| {
                         let block = div().flex_none().w_full().child(v.text.clone());
+                        if let Some((start, _)) = v.timing {
+                            let active = cursor == Some((i, true));
+                            let seconds = f64::from(start) / 1000.;
+                            return block
+                                .id(("lyric-line", i))
+                                .rounded(px(tokens::R_XS))
+                                .px(px(12.))
+                                .py(px(if edge < 185. { 6. } else { 9. }))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_size(if edge < 185. {
+                                    type_size::LEAD
+                                } else {
+                                    type_size::SECTION
+                                })
+                                .line_height(px(if edge < 185. { 26. } else { 31. }))
+                                .text_color(rgb(if active {
+                                    colors.mark
+                                } else {
+                                    colors.secondary
+                                }))
+                                .when(active, |el| el.bg(rgb(colors.active_bg)))
+                                .when(can_seek && seconds < duration, |el| {
+                                    el.cursor_pointer()
+                                        .when(!active, |el| {
+                                            el.hover(|s| {
+                                                s.bg(rgb(colors.hover)).text_color(rgb(colors.text))
+                                            })
+                                        })
+                                        .on_click(cx.listener(move |p, _, w, cx| {
+                                            p.act(
+                                                Action::Playback(Control::Seek(seconds / duration)),
+                                                w,
+                                                cx,
+                                            );
+                                        }))
+                                })
+                                .into_any_element();
+                        }
                         if v.heading {
                             block
                                 .mt(px(if i == 0 { 0. } else { 22. }))
@@ -239,13 +349,15 @@ impl Player {
                                 })
                                 .line_height(px(if edge < 185. { 28. } else { 33. }))
                         }
+                        .into_any_element()
                     })),
             );
         } else {
             let message = match self.lyrics.state {
-                State::Loading => "Ищем текст на Genius…",
-                State::Missing => "На Genius не нашлось текста для этой песни.",
-                _ => "Не удалось загрузить текст с Genius.",
+                State::Loading => "Ищем текст в LRCLIB…",
+                State::Instrumental => "Инструментальная композиция",
+                State::Missing => "В LRCLIB пока нет текста для этой песни.",
+                _ => "Не удалось загрузить текст из LRCLIB.",
             };
             body = body
                 .flex_col()
@@ -258,15 +370,18 @@ impl Player {
                         .text_color(rgb(colors.muted))
                         .child(message),
                 )
-                .when(!matches!(self.lyrics.state, State::Loading), |el| {
-                    el.child(button(
-                        "lyrics-retry",
-                        "Попробовать ещё раз",
-                        Action::RetryLyrics,
-                        true,
-                        cx,
-                    ))
-                });
+                .when(
+                    matches!(self.lyrics.state, State::Missing | State::Failed),
+                    |el| {
+                        el.child(button(
+                            "lyrics-retry",
+                            "Попробовать ещё раз",
+                            Action::RetryLyrics,
+                            true,
+                            cx,
+                        ))
+                    },
+                );
         }
         div()
             .flex()
@@ -302,10 +417,65 @@ fn verses_preserve_sections_line_breaks_and_blank_lines() {
     assert_eq!(v[4].text.as_ref(), "Финал");
 }
 
+#[test]
+fn active_line_tracks_position_boundaries_silence_and_backward_seeks() {
+    use crate::lrclib::Cue;
+    let state = State::from_text(Text::Synced(vec![
+        Cue {
+            start_ms: 2200,
+            end_ms: 3150,
+            text: "A".into(),
+        },
+        Cue {
+            start_ms: 3150,
+            end_ms: 5100,
+            text: "B".into(),
+        },
+        Cue {
+            start_ms: 7250,
+            end_ms: u32::MAX,
+            text: "C".into(),
+        },
+    ]));
+    assert_eq!(state.cursor(0.), Some((0, false)));
+    assert_eq!(state.cursor(2.2), Some((0, true)));
+    assert_eq!(state.cursor(3.149), Some((0, true)));
+    assert_eq!(state.cursor(3.15), Some((1, true)));
+    assert_eq!(state.cursor(5.1), Some((1, false)));
+    assert_eq!(state.cursor(7.25), Some((2, true)));
+    assert_eq!(state.cursor(2.2), Some((0, true)));
+    assert_eq!(
+        State::from_text(Text::Plain("A\nB".into())).cursor(3.),
+        None
+    );
+    assert_eq!(State::Instrumental.cursor(0.), None);
+
+    let mut lyrics = Lyrics {
+        state,
+        open: true,
+        ..Default::default()
+    };
+    let mut playback = Playback {
+        position: 2.1,
+        playing: true,
+        ..Default::default()
+    };
+    assert_eq!(lyrics.poll_delay(&playback), Duration::from_millis(100));
+    playback.position = 5.05;
+    assert_eq!(lyrics.poll_delay(&playback), Duration::from_millis(50));
+    playback.position = 7.18;
+    assert_eq!(lyrics.poll_delay(&playback), Duration::from_millis(70));
+    playback.playing = false;
+    assert_eq!(lyrics.poll_delay(&playback), Duration::from_millis(250));
+    playback.playing = true;
+    lyrics.close();
+    assert_eq!(lyrics.poll_delay(&playback), Duration::from_millis(250));
+}
+
 #[cfg(test)]
 #[test]
-#[ignore = "opens a hidden GPUI player and queries two real songs on Genius"]
-fn genius_live_search() {
+#[ignore = "opens a hidden GPUI player and queries two real songs on LRCLIB"]
+fn lrclib_live_search() {
     fn song(id: &str, artist: &str, title: &str) -> Playback {
         Playback {
             track: Some(Track {
@@ -317,10 +487,12 @@ fn genius_live_search() {
                 library_id: None,
                 save: SaveState::Ready,
             }),
+            can_seek: true,
+            duration: if id == "1_1" { 261. } else { 145. },
             ..Default::default()
         }
     }
-    let dir = std::env::temp_dir().join(format!("belyash-genius-{:016x}", fastrand::u64(..)));
+    let dir = std::env::temp_dir().join(format!("belyash-lrclib-{:016x}", fastrand::u64(..)));
     let data = dir.clone();
     let passed = Rc::new(Cell::new(false));
     let ok = passed.clone();
@@ -397,26 +569,59 @@ fn genius_live_search() {
                                     p.lyrics.scroll.bounds().size,
                                     p.lyrics.scroll.max_offset()
                                 );
+                                assert!(p.lyrics.state.synced());
+                                assert!(parts.len() > 15);
+                                let middle = parts.len() / 2;
+                                let seconds = f64::from(parts[middle].timing.unwrap().0) / 1000.;
+                                let fraction = seconds / p.playback.duration;
+                                if step == 1 {
+                                    p.act(Action::Playback(Control::Seek(fraction)), w, cx);
+                                    assert_eq!(
+                                        p.lyrics.state.cursor(p.display_position()),
+                                        Some((middle, true))
+                                    );
+                                    step = 2;
+                                    return false;
+                                }
+                                if step == 2 {
+                                    assert!(p.lyrics.scroll.destination() < px(0.));
+                                    let line = p.lyrics.scroll.bounds_for_item(middle).unwrap();
+                                    let center = line.center().y + p.lyrics.scroll.destination();
+                                    assert!(
+                                        (center - p.lyrics.scroll.bounds().center().y).abs()
+                                            < px(1.)
+                                    );
+                                    assert!(p.lyrics.scroll_key("home", w, cx));
+                                    assert!(p.lyrics.detached());
+                                    assert_eq!(p.lyrics.scroll.destination(), px(0.));
+                                    step = 3;
+                                    return false;
+                                }
+                                if step == 3 {
+                                    assert!(p.lyrics.detached());
+                                    assert_eq!(p.lyrics.scroll.destination(), px(0.));
+                                    p.act(Action::FollowLyrics, w, cx);
+                                    step = 4;
+                                    return false;
+                                }
+                                assert!(!p.lyrics.detached());
+                                if step == 4 {
+                                    assert!(p.lyrics.scroll.destination() < px(0.));
+                                    p.slider_drag = Some(SliderDrag::Seek(Bounds::default(), 0.));
+                                    assert_eq!(p.display_position(), 0.);
+                                    p.slider_drag = None;
+                                    assert_eq!(
+                                        p.lyrics.state.cursor(p.display_position()),
+                                        Some((middle, true))
+                                    );
+                                }
                                 assert!(p.lyrics.scroll_key("pagedown", w, cx));
                                 assert!(p.lyrics.scroll.destination() < px(0.));
                                 assert!(p.lyrics.scroll_key("home", w, cx));
                                 assert_eq!(p.lyrics.scroll.destination(), px(0.));
-                                let size = parts.iter().map(|v| v.text.len()).sum::<usize>();
-                                println!(
-                                    "Genius result {step}, {} blocks, {size} bytes",
-                                    parts.len()
-                                );
-                                if size < 70
-                                    || parts.iter().any(|v| {
-                                        v.text.contains("Contributors")
-                                            || v.text.contains("Read More")
-                                    })
-                                {
-                                    return true;
-                                }
                             }
-                            State::Failed => {
-                                println!("Genius unavailable in step {step}");
+                            State::Failed | State::Instrumental => {
+                                println!("LRCLIB unavailable or instrumental in step {step}");
                                 return true;
                             }
                             State::Missing => {
@@ -424,15 +629,21 @@ fn genius_live_search() {
                                 return true;
                             }
                         }
-                        if step == 1 {
+                        if step == 4 {
                             p.act(Action::ToggleLyrics, w, cx);
                             assert!(p.page == Page::Library && !p.lyrics.open);
                             p.act(Action::Show(Page::NowPlaying), w, cx);
                             p.act(Action::ToggleLyrics, w, cx);
                             assert!(matches!(p.lyrics.state, State::Ready(_)));
+                            assert!(!p.lyrics.detached());
+                            // Skip a song before its debounce expires. No stale request
+                            // or old scroll position should survive the second switch.
+                            p.update_playback(song("1_3", "Серега Пират", "Маша"), w, cx);
                             p.update_playback(song("1_2", "MAYOT", "High"), w, cx);
                             assert!(matches!(p.lyrics.state, State::Loading));
-                            step = 2;
+                            assert_eq!(p.lyrics.scroll.destination(), px(0.));
+                            assert_eq!(p.lyrics.query.as_ref().unwrap().title, "High");
+                            step = 5;
                             return false;
                         }
                         p.act(Action::ToggleLyrics, w, cx);

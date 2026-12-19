@@ -42,7 +42,7 @@ impl RowEdits {
             Some(Saving | Removing | Restoring) => {
                 return line.child(Icon::Pending.render(20., colors.muted));
             }
-            Some(SavedReadonly) => return line.child(Icon::Saved.render(20., colors.disabled)),
+            Some(SavedReadonly) => return line.child(Icon::Saved.render(20., colors.mark)),
             None if item.is_artist && !matches!(source, "search_header" | "library") => {
                 return line;
             }
@@ -233,7 +233,7 @@ impl RowEdits {
                 .child(Icon::Add.render(21., colors.secondary)),
             "remove" => button
                 .w(px(32.))
-                .child(Icon::Saved.render(20., colors.muted)),
+                .child(Icon::Saved.render(20., colors.mark)),
             "restore" => button
                 .w(px(32.))
                 .bg(rgb(colors.tint))

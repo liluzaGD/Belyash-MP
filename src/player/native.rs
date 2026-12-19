@@ -66,6 +66,7 @@ impl Player {
     ) {
         let generation = self.generation;
         let mut deck = Deck::with_modes(self.preferences.shuffle, self.preferences.repeat);
+        deck.control(Control::Volume(self.preferences.volume_level()));
         deck.restore(client.user_id(), self.store.queue_path(client.user_id()));
         self.update_playback(deck.snapshot(), window, cx);
         self.native = Some(Native {
@@ -79,8 +80,9 @@ impl Player {
         self.act(Action::Show(Page::Library), window, cx);
         let timer = cx.background_executor().clone();
         cx.spawn_in(window, async move |entity, cx| {
+            let mut delay = Duration::from_millis(250);
             loop {
-                timer.timer(Duration::from_millis(250)).await;
+                timer.timer(delay).await;
                 if !entity
                     .update_in(cx, |p, window, cx| {
                         let Some(native) = &mut p.native else {
@@ -115,6 +117,7 @@ impl Player {
                             cx.notify();
                         }
                         p.update_playback(snapshot, window, cx);
+                        delay = p.lyrics.poll_delay(&p.playback);
                         true
                     })
                     .unwrap_or(false)

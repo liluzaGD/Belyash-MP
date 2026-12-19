@@ -167,13 +167,47 @@ pub(super) struct Scroll<T = ScrollHandle> {
 struct ScrollState {
     motion: Cell<Option<Glide>>,
     scheduled: Cell<bool>,
+    manual: Cell<bool>,
 }
 
 pub(super) type ListScroll = Scroll<UniformListScrollHandle>;
 
 impl Scroll {
     pub(super) fn by(&self, delta: Pixels, window: &mut Window, cx: &App) {
+        self.glide.manual.set(true);
         advance(self, &self.glide, delta, cx.reduce_motion(), window);
+    }
+
+    pub(super) fn manual(&self) -> bool {
+        self.glide.manual.get()
+    }
+
+    pub(super) fn resume(&self) {
+        self.glide.manual.set(false);
+    }
+
+    // Called after layout. Wrapped lines have variable heights, including
+    // after resizing the window. Child bounds do not include the scroll offset.
+    pub(super) fn follow(&self, index: usize, window: &mut Window, cx: &App) {
+        if self.manual() {
+            return;
+        }
+        let Some(row) = self.bounds_for_item(index) else {
+            return;
+        };
+        let viewport = self.bounds();
+        let target = (viewport.center().y - row.center().y).clamp(-self.max_offset().y, px(0.));
+        if (target - self.destination()).abs() < px(0.5) {
+            return;
+        }
+        self.glide.motion.set(None);
+        let delta = target - self.offset().y;
+        if cx.reduce_motion() || delta.abs() > viewport.size.height {
+            set_y(self, target);
+            window.on_next_frame(|w, _| w.refresh());
+        } else {
+            advance(self, &self.glide, delta, false, window);
+        }
     }
 
     pub(super) fn destination(&self) -> Pixels {
@@ -296,6 +330,7 @@ fn bind<E: Styled + InteractiveElement>(
             if delta == px(0.) || handle.max_offset().y <= px(0.) {
                 return;
             }
+            state.manual.set(true);
             // Touchpads already include precise motion and inertia from Windows.
             advance(
                 &handle,

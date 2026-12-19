@@ -120,6 +120,7 @@ impl Player {
         }
         // Stop native playback immediately, then clear the private WebView2
         // profile that stores the official VK login cookies.
+        self.finish_drag();
         self.generation += 1;
         self.native = None;
         self.lyrics = Default::default();
@@ -134,6 +135,7 @@ impl Player {
     }
 
     pub(super) fn reset_session(&mut self, cx: &mut Context<Self>) {
+        self.finish_drag();
         self.generation += 1;
         self.login_view = None;
         self.login_error = None;
@@ -145,8 +147,6 @@ impl Player {
         self.playback = Playback::default();
         self.cover_task = None;
         self.cover = None;
-        self.last_volume = 0.75;
-        self.slider_drag = None;
         self.remove_confirmation = None;
         self.queue = None;
         self.queue_origin = None;

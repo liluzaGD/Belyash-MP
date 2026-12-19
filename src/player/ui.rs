@@ -103,7 +103,7 @@ pub(super) fn pill(
         .font_weight(FontWeight::MEDIUM)
         .bg(rgb(if active { c.active_bg } else { c.elevated }))
         .border_color(rgb(if active { c.active_border } else { c.elevated }))
-        .text_color(rgb(if active { c.success } else { c.muted }))
+        .text_color(rgb(if active { c.mark } else { c.muted }))
         .when(!active, |v| {
             v.cursor_pointer()
                 .smooth_hover(|s| {
@@ -113,7 +113,7 @@ pub(super) fn pill(
                 })
                 .on_click(cx.listener(move |p, _, w, cx| p.act(action, w, cx)))
         })
-        .child(icon.render(18., if active { c.success } else { c.muted }))
+        .child(icon.render(18., if active { c.mark } else { c.muted }))
         .child(label)
 }
 
@@ -162,7 +162,7 @@ pub(super) fn button_face(
             Some((Icon::Plus, colors.on_action))
         }
         Action::Library(LibraryAction::Restore) => Some((Icon::Restore, colors.on_action)),
-        Action::AskRemove(_) => Some((Icon::Check, colors.success)),
+        Action::AskRemove(_) => Some((Icon::Check, colors.mark)),
         Action::Access(AccessAction::Cancel)
         | Action::SearchBack
         | Action::Catalog(CatalogAction::Show(
@@ -180,7 +180,7 @@ pub(super) fn button_face(
     match action {
         Action::AskRemove(_) => face
             .bg(rgb(colors.active_bg))
-            .text_color(rgb(colors.success))
+            .text_color(rgb(colors.mark))
             .smooth_hover(|style| style.bg(rgb(colors.hover))),
         Action::Preference(Preference::AskLogout) | Action::Access(AccessAction::Forget) => face
             .bg(rgb(colors.warning))

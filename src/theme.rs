@@ -43,6 +43,9 @@ pub struct Settings {
     pub winter: bool,
     pub shuffle: bool,
     pub repeat: Repeat,
+    // Keep the last audible level when the user mutes the player.
+    pub volume_percent: u8,
+    pub muted: bool,
 }
 
 impl Default for Settings {
@@ -53,6 +56,8 @@ impl Default for Settings {
             winter: true,
             shuffle: false,
             repeat: Repeat::None,
+            volume_percent: 75,
+            muted: false,
         }
     }
 }
@@ -75,6 +80,22 @@ fn profile_path(local: &Path) -> PathBuf {
 }
 
 impl Settings {
+    pub fn volume_level(self) -> f64 {
+        if self.muted {
+            0.
+        } else {
+            f64::from(self.volume_percent.clamp(1, 100)) / 100.
+        }
+    }
+
+    pub fn remember_volume(&mut self, level: f64) {
+        let percent = (level.clamp(0., 1.) * 100.).round() as u8;
+        self.muted = percent == 0;
+        if !self.muted {
+            self.volume_percent = percent;
+        }
+    }
+
     pub fn load() -> Self {
         app_dir()
             .ok()
@@ -119,11 +140,6 @@ impl Settings {
             };
         let accent = self.accent;
         let standard = accent == tokens::BRAND_BLUE && !self.light;
-        let success = if self.light {
-            0x12663c
-        } else {
-            tokens::SUCCESS_FG
-        };
         // Exact user color for the swatch and progress, contrast-adjusted for text.
         let ink = if luminance(accent) > 0.179 {
             0x000000
@@ -136,7 +152,7 @@ impl Settings {
             accent
         };
         for _ in 0..12 {
-            if contrast(mark, elevated) >= 5.2 {
+            if contrast(mark, elevated) >= 5.2 && contrast(mark, mix(panel, mark, 0.12)) >= 4.5 {
                 break;
             }
             mark = mix(mark, text, 0.12);
@@ -155,7 +171,6 @@ impl Settings {
             accent,
             ink,
             mark,
-            success,
             action: if self.light {
                 tokens::ACTION_FG
             } else {
@@ -167,8 +182,8 @@ impl Settings {
                 tokens::ACTION_FG
             },
             action_hover: if self.light { 0x333333 } else { 0xd4d4d4 },
-            active_bg: mix(panel, success, 0.12),
-            active_border: mix(panel, success, 0.45),
+            active_bg: mix(panel, mark, 0.12),
+            active_border: mix(panel, mark, 0.45),
             tonal: if standard {
                 tokens::BRAND_BLUE_DEEP
             } else {
@@ -252,7 +267,6 @@ pub struct Palette {
     pub action_hover: u32,
     pub elevated: u32,
     pub secondary: u32,
-    pub success: u32,
     pub active_bg: u32,
     pub active_border: u32,
     pub tonal: u32,
@@ -307,6 +321,9 @@ mod tests {
                 .palette();
                 assert!(contrast(p.mark, p.panel) > 4.5);
                 assert!(contrast(p.mark, p.background) > 4.5);
+                assert!(contrast(p.mark, p.active_bg) >= 4.5);
+                assert_eq!(p.active_bg, mix(p.panel, p.mark, 0.12));
+                assert_eq!(p.active_border, mix(p.panel, p.mark, 0.45));
                 assert!(contrast(p.ink, p.accent) > 4.5);
             }
         }
@@ -317,6 +334,28 @@ mod tests {
         assert!(prefs.light && prefs.winter && !prefs.shuffle);
         assert_eq!(prefs.accent, 123456);
         assert_eq!(prefs.repeat, Repeat::None);
+        assert_eq!(prefs.volume_level(), 0.75);
+    }
+
+    #[test]
+    fn volume_and_mute_survive_reopening() {
+        let reopen = |prefs: Settings| -> Settings {
+            serde_json::from_slice(&serde_json::to_vec(&prefs).unwrap()).unwrap()
+        };
+        for level in [0.01, 0.23, 0.75, 1.0] {
+            let mut prefs = Settings::default();
+            prefs.remember_volume(level);
+            let mut reopened = reopen(prefs);
+            assert_eq!(reopened.volume_level(), level);
+            reopened.remember_volume(0.);
+            let mut muted = reopen(reopened);
+            assert_eq!(muted.volume_level(), 0.);
+            muted.muted = false;
+            assert_eq!(muted.volume_level(), level);
+            muted.remember_volume(0.);
+            muted.remember_volume(0.42);
+            assert_eq!(reopen(muted).volume_level(), 0.42);
+        }
     }
 
     #[test]
@@ -332,7 +371,7 @@ mod tests {
             }
             .palette();
             assert!(contrast(p.action, p.on_action) >= 4.5);
-            assert!(contrast(p.success, p.active_bg) >= 4.5);
+            assert!(contrast(p.mark, p.active_bg) >= 4.5);
             assert!(contrast(p.muted, p.elevated) >= 4.5);
         }
     }
@@ -347,6 +386,8 @@ mod tests {
             winter: false,
             shuffle: true,
             repeat: Repeat::Audio,
+            volume_percent: 37,
+            muted: true,
         };
         prefs.write_to(&dir).unwrap();
         let path = dir.join("settings.json");

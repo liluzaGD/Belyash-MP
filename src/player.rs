@@ -121,6 +121,7 @@ enum Action {
     ToggleQueue,
     ToggleLyrics,
     RetryLyrics,
+    FollowLyrics,
     Library(LibraryAction),
     Catalog(CatalogAction),
     AskRemove(LibrarySlot),
@@ -158,7 +159,6 @@ struct Player {
     snow: Option<gpui::Entity<winter::Snow>>,
     focus: FocusHandle,
     playback: Playback,
-    last_volume: f64,
     slider_drag: Option<SliderDrag>,
     lyrics: lyrics::Lyrics,
     cover: Option<Arc<Image>>,
@@ -209,12 +209,13 @@ impl Player {
                 if player.snow.is_some() {
                     cx.notify();
                 }
-            } else if player.slider_drag.take().is_some() {
+            } else if player.finish_drag().is_some() {
                 cx.notify();
             }
         })
         .detach();
         cx.on_app_quit(|player, _| {
+            player.finish_drag();
             player.native = None;
             std::future::ready(())
         })
@@ -238,7 +239,6 @@ impl Player {
             snow: None,
             focus,
             playback: Playback::default(),
-            last_volume: 0.75,
             slider_drag: None,
             lyrics: Default::default(),
             cover: None,
@@ -285,9 +285,6 @@ impl Player {
                     });
                 })
             });
-        }
-        if let Some(volume) = snapshot.volume.filter(|volume| *volume > 0.0) {
-            self.last_volume = volume;
         }
         let changed_track = snapshot
             .track
@@ -444,6 +441,7 @@ impl Player {
             }
             Action::ToggleLyrics => self.toggle_lyrics(window, cx),
             Action::RetryLyrics => self.load_lyrics(window, cx),
+            Action::FollowLyrics => self.lyrics.follow(),
             Action::ToggleQueue => self.toggle_queue(window, cx),
             Action::AskRemove(slot) => {
                 self.remove_confirmation = self
@@ -460,12 +458,12 @@ impl Player {
             Action::Preference(change) => self.change_preference(change, window, cx),
             Action::Playback(control) => self.send_control(control),
             Action::Mute => {
-                let level = if self.playback.volume.unwrap_or(0.0) > 0.0 {
-                    0.0
-                } else {
-                    self.last_volume
-                };
+                self.finish_drag();
+                self.preferences.muted = !self.preferences.muted;
+                let level = self.preferences.volume_level();
+                self.playback.volume = Some(level);
                 self.send_control(Control::Volume(level));
+                self.save_preferences();
             }
         }
         cx.notify();
@@ -495,6 +493,12 @@ impl Player {
     }
 
     fn send_control(&mut self, control: Control) {
+        if let Control::Seek(fraction) = control
+            && self.playback.can_seek
+        {
+            self.playback.position = fraction.clamp(0., 1.) * self.playback.duration;
+            self.lyrics.follow();
+        }
         if let Some(native) = &mut self.native {
             native.deck.control(control);
             if matches!(control, Control::Shuffle | Control::Repeat) {
@@ -687,6 +691,15 @@ impl Player {
                     .child(title),
             );
         if self.lyrics.open {
+            if self.lyrics.detached() {
+                row = row.child(button(
+                    "lyrics-follow",
+                    "К текущей строке",
+                    Action::FollowLyrics,
+                    true,
+                    cx,
+                ));
+            }
             return row.child(button(
                 "lyrics-close",
                 "Закрыть текст",
@@ -944,8 +957,10 @@ impl Player {
                     .flex()
                     .items_center()
                     .gap(px(6.))
-                    .child(Icon::Check.render(16., colors.success))
-                    .child(hint("В моей музыке · удаление недоступно")),
+                    .child(Icon::Check.render(16., colors.mark))
+                    .child(
+                        hint("В моей музыке · удаление недоступно").text_color(rgb(colors.mark)),
+                    ),
             ),
             SaveState::Unavailable => column.child(hint("Добавление трека недоступно")),
         }
@@ -1128,7 +1143,7 @@ impl Render for Player {
             .on_mouse_move(cx.listener(|player, event: &gpui::MouseMoveEvent, _, cx| {
                 if event.dragging() {
                     player.drag_slider(event.position.x, cx);
-                } else if player.slider_drag.take().is_some() {
+                } else if player.finish_drag().is_some() {
                     cx.notify();
                 }
             }))

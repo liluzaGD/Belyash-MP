@@ -12,7 +12,6 @@ pub const BRAND_BLUE: u32 = 0x0f98d9;
 pub const BRAND_BLUE_LIGHT: u32 = 0x8bceff;
 pub const BRAND_BLUE_DEEP: u32 = 0x004b6f;
 pub const BRAND_BLUE_SOFT: u32 = 0xc9e6ff;
-pub const SUCCESS_FG: u32 = 0x7bdea6;
 pub const ALERT_FG: u32 = 0xff7a6e;
 pub const DANGER_BG: u32 = 0x93000a;
 pub const DANGER_FG: u32 = 0xffb4ab;
