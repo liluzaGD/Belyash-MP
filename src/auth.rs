@@ -55,6 +55,27 @@ impl Session {
         })
     }
 
+    pub fn user_id(&self) -> Option<i64> {
+        self.user_id.filter(|&id| id > 0)
+    }
+
+    // Older builds stored the timestamp verbatim. VK responses can express
+    // absolute times in either seconds or milliseconds.
+    fn seconds_left(&self, at: u64) -> Option<u64> {
+        let expiry = self.expires_at?;
+        let expiry = if expiry >= 1_000_000_000_000 {
+            expiry / 1000
+        } else {
+            expiry
+        };
+        Some(expiry.saturating_sub(at))
+    }
+
+    pub fn needs_renewal(&self) -> bool {
+        self.seconds_left(now())
+            .is_some_and(|remaining| remaining <= 120)
+    }
+
     pub fn matches_user(&self, user: i64) -> bool {
         user > 0 && self.user_id.is_none_or(|id| id == user)
     }
@@ -71,10 +92,8 @@ impl Session {
     }
 
     pub fn token(&self) -> Result<&str> {
-        if self
-            .expires_at
-            .is_some_and(|expires| expires <= now().saturating_add(60))
-        {
+        // A proactive renewal must not invalidate an otherwise usable session.
+        if self.seconds_left(now()) == Some(0) {
             return Err(Error::Auth);
         }
         Ok(&self.access_token)
@@ -241,6 +260,24 @@ mod tests {
         assert!(store.load().is_err());
         store.clear().unwrap();
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn renewal_window_does_not_invalidate_a_live_session() {
+        let time = now();
+        let sample = "vk1.synthetic-test-value-never-sent-to-vk";
+        for expiry in [time + 50, (time + 50) * 1000] {
+            let session = Session::web(sample, Some(expiry)).unwrap();
+            assert!(session.needs_renewal());
+            assert_eq!(session.token().unwrap(), sample);
+            assert_eq!(session.seconds_left(time + 50), Some(0));
+        }
+        assert!(
+            !Session::web(sample, Some(time + 1800))
+                .unwrap()
+                .needs_renewal()
+        );
+        assert!(!Session::web(sample, None).unwrap().needs_renewal());
     }
 
     #[test]

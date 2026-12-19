@@ -1,12 +1,10 @@
-(() => {
+((renewing) => {
   "use strict";
   const waiting = () => ({ state: "waiting" });
   const pending = () => ({ state: "pending" });
   try {
     const host = String(location.hostname || "").toLowerCase();
-    const mainHost =
-      /(^|\.)vk\.(com|ru)$/.test(host) &&
-      !/^(id|login|oauth|connect|api)\./.test(host);
+    const mainHost = /^(?:(?:www|m)\.)?vk\.(com|ru)$/.test(host);
     if (!mainHost) return waiting();
     const vk = window.vk;
     const userId = Number(vk && vk.id);
@@ -70,19 +68,18 @@
       if (token.length < 16 || token.length > 4096 || /[\s\x00-\x1f\x7f]/.test(token)) {
         return { state: "error", error: "format" };
       }
-      const positive = (number) =>
-        typeof number === "number" && Number.isFinite(number) && number > 0
-          ? Math.floor(number)
-          : null;
-      let expires = null;
-      if (positive(raw.expired_at) !== null) expires = positive(raw.expired_at);
-      else if (positive(raw.expires_at) !== null) expires = positive(raw.expires_at);
-      else if (positive(raw.expires_in) !== null) {
-        expires = Math.floor(Date.now() / 1000) + positive(raw.expires_in);
-      } else if (positive(raw.expires) !== null) {
-        const value = positive(raw.expires);
-        expires = value >= 1000000000 ? value : Math.floor(Date.now() / 1000) + value;
+      const positive = (value) => {
+        if (typeof value === "string" && /^\d+$/.test(value)) value = Number(value);
+        return Number.isFinite(value) && value > 0 ? Math.floor(value) : null;
+      };
+      const now = Math.floor(Date.now() / 1000);
+      let expires = positive(raw.expired_at) ?? positive(raw.expires_at);
+      if (expires === null) {
+        const ttl = positive(raw.expires_in);
+        expires = ttl === null ? positive(raw.expires) : now + ttl;
+        if (expires !== null && expires < 1000000000) expires += now;
       }
+      if (expires >= 1000000000000) expires = Math.floor(expires / 1000);
       return { state: "done", access_token: token, expires_at: expires };
     };
 
@@ -132,10 +129,13 @@
     };
 
     const begin = () => {
+      // Reuse the normal VK login path on renewal, skipping the cached page
+      // value that may have just been rejected by the API.
       const webToken = vk && vk.webToken;
       const flags = vk && vk.pe;
       const webTokenExpires = Number(webToken && webToken.expired_at);
       if (
+        !renewing &&
         webToken &&
         flags &&
         flags["frontend.use_bff_webtoken"] &&
@@ -156,7 +156,11 @@
           .then(
             (value) => {
               const parsed = normalize(value);
-              if (parsed.state === "error") return direct();
+              if (parsed.error === "captcha") return parsed;
+              if (parsed.state === "error" || (renewing && (
+                parsed.access_token === webToken?.access_token ||
+                (parsed.expires_at && parsed.expires_at <= Date.now() / 1000 + 120)
+              ))) return direct();
               return parsed;
             },
             () => direct(),
@@ -181,4 +185,4 @@
   } catch (_) {
     return { state: "error", error: "format" };
   }
-})()
+})

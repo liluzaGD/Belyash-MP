@@ -337,6 +337,29 @@ impl Client {
         Self::from_session(session, None).check_access()
     }
 
+    // Verify a replacement exactly as for login, but never silently switch
+    // accounts. Saving is deferred until the UI confirms the generation.
+    pub fn renew(mut session: Session, expected: i64, _store: &Store) -> Result<Self> {
+        session.bind_user(expected)?;
+        let candidate = Self::from_session(session, None);
+        #[cfg(test)]
+        let candidate = Self {
+            endpoint: _store.fixture.clone(),
+            ..candidate
+        };
+        candidate.check_access()
+    }
+
+    pub fn needs_renewal(&self) -> bool {
+        self.session
+            .lock()
+            .is_ok_and(|session| session.needs_renewal())
+    }
+
+    pub fn same_session(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.session, &other.session)
+    }
+
     pub fn restore(store: Store) -> Result<Option<Self>> {
         let Some(session) = store.load()? else {
             return Ok(None);
@@ -398,7 +421,7 @@ impl Client {
             return Err(Error::Auth);
         }
         let token = {
-            let session = self.session.lock().map_err(|_| Error::Auth)?;
+            let session = self.session.lock().map_err(|_| Error::Storage)?;
             session.token()?.to_owned()
         };
         self.post(method, &params, &token)

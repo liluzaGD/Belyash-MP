@@ -1313,8 +1313,37 @@ impl Render for Player {
                             .flex()
                             .flex_col()
                             .child(self.header(cx))
+                            .when(
+                                self.native.as_ref().is_some_and(|n| n.needs_login()),
+                                |body| {
+                                    body.child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .px(px(26.))
+                                            .pb(px(8.))
+                                            .gap(px(10.))
+                                            .child(
+                                                div()
+                                                    .text_color(rgb(colors.muted))
+                                                    .child("VK просит подтвердить вход"),
+                                            )
+                                            .child(button(
+                                                "renew-login",
+                                                "Войти через VK",
+                                                Action::Access(AccessAction::Login),
+                                                true,
+                                                cx,
+                                            )),
+                                    )
+                                },
+                            )
                             .when_some(
-                                self.native.as_ref().and_then(|n| n.error.or(n.deck.error)),
+                                self.native
+                                    .as_ref()
+                                    .filter(|n| !n.needs_login())
+                                    .and_then(|n| n.error.or(n.deck.error)),
                                 |body, message| {
                                     body.child(
                                         div()

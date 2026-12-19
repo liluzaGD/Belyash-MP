@@ -26,7 +26,8 @@ use crate::{auth::valid_token, theme::Settings};
 
 pub const LOGIN_URL: &str = "https://vk.com/login?to=audio";
 
-const AUTH_SCRIPT: &str = include_str!("web_auth.js");
+const AUTH_SCRIPT: &str = concat!(include_str!("web_auth.js"), "(false)");
+const RENEW_SCRIPT: &str = concat!(include_str!("web_auth.js"), "(true)");
 const AUTH_INIT_SCRIPT: &str = r#"
 (() => {
   const hide = () => {
@@ -105,6 +106,28 @@ impl AuthView {
         events: Sender<AuthEvent>,
         profile: Option<&std::path::Path>,
     ) -> Result<Self> {
+        Self::build(parent, settings, events, profile, false)
+    }
+
+    pub fn for_renewal(
+        parent: Win32WindowHandle,
+        settings: Settings,
+        events: Sender<AuthEvent>,
+        profile: Option<&std::path::Path>,
+    ) -> Result<Self> {
+        let view = Self::build(parent, settings, events, profile, true)?;
+        // Never show or focus the background view or interact with a sign-in prompt.
+        view.view.load_url("https://vk.com/audio")?;
+        Ok(view)
+    }
+
+    fn build(
+        parent: Win32WindowHandle,
+        settings: Settings,
+        events: Sender<AuthEvent>,
+        profile: Option<&std::path::Path>,
+        renewing: bool,
+    ) -> Result<Self> {
         let profile_dir = match profile {
             Some(path) => path.to_owned(),
             None => crate::theme::app_dir()?.join("WebView2"),
@@ -127,10 +150,11 @@ impl AuthView {
             .with_visible(false)
             .with_focused(false)
             .with_autoplay(false)
+            .with_download_started_handler(|_, _| false)
             .with_initialization_script_for_main_only(AUTH_INIT_SCRIPT, true)
             .with_navigation_handler(|url| is_vk_url(&url))
-            .with_new_window_req_handler(|url, _| {
-                if url == "about:blank" || is_vk_url(&url) {
+            .with_new_window_req_handler(move |url, _| {
+                if !renewing && (url == "about:blank" || is_vk_url(&url)) {
                     NewWindowResponse::Allow
                 } else {
                     NewWindowResponse::Deny
@@ -220,10 +244,31 @@ impl AuthView {
     }
 
     pub fn poll_token(&self) {
+        self.poll(AUTH_SCRIPT);
+    }
+
+    pub fn poll_renewal(&self) {
+        self.poll(RENEW_SCRIPT);
+    }
+
+    pub fn needs_interaction(&self) -> bool {
+        self.view
+            .url()
+            .ok()
+            .and_then(|s| Url::parse(&s).ok())
+            .is_some_and(|url| {
+                matches!(
+                    url.host_str(),
+                    Some("id.vk.com" | "id.vk.ru" | "login.vk.com" | "login.vk.ru")
+                ) || matches!(url.path(), "/login" | "/login/" | "/join" | "/restore")
+            })
+    }
+
+    fn poll(&self, script: &'static str) {
         let events = self.events.clone();
         let _ = self
             .view
-            .evaluate_script_with_callback(AUTH_SCRIPT, move |value| {
+            .evaluate_script_with_callback(script, move |value| {
                 if let Some(event) = parse_result(&value) {
                     let _ = events.try_send(event);
                 }

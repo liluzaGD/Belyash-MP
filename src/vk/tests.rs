@@ -164,6 +164,30 @@ fn login_checks_audio_rights_and_handles_expired_tokens() {
 }
 
 #[test]
+fn renewal_requires_the_same_user_and_audio_access_before_replacing_storage() {
+    for (profile, expected) in [(99, Error::Auth), (42, Error::Access)] {
+        let mut replies = vec![json!({"response":{"id":profile}})];
+        if profile == 42 {
+            replies.push(json!({"error":{"error_code":15}}));
+        }
+        let (store, requests) = empty_fixture(replies);
+        let mut initial = Session::web(TOKEN, Some(1)).unwrap();
+        initial.bind_user(42).unwrap();
+        store.save(&initial).unwrap();
+        let result = Client::renew(Session::web(TOKEN, None).unwrap(), 42, &store);
+        assert_eq!(result.err(), Some(expected));
+        let saved = store.load().unwrap().unwrap();
+        assert_eq!(saved.user_id(), Some(42));
+        assert!(saved.token().is_err());
+        store.clear().unwrap();
+        assert_eq!(
+            requests.join().unwrap().len(),
+            if profile == 42 { 2 } else { 1 }
+        );
+    }
+}
+
+#[test]
 fn session_close_cancels_subsequent_requests_in_background_jobs() {
     let api = Client::new(TOKEN).unwrap();
     let worker = api.clone();

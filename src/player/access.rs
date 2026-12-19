@@ -37,7 +37,92 @@ impl Player {
 
     pub(super) fn restore_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let store = self.store.clone();
-        self.sign_in(window, cx, move || Client::restore(store));
+        self.sign_in(window, cx, true, move || Client::restore(store));
+    }
+
+    // Keep the same player generation, queue and Windows media session throughout
+    // renewal. Only this app's existing VK profile can authorize the same account.
+    pub(super) fn renew_session(&mut self, user: i64, window: &mut Window, cx: &mut Context<Self>) {
+        let generation = self.generation;
+        let profile = self.profile.clone();
+        let settings = self.preferences;
+        let store = self.store.clone();
+        let timer = cx.background_executor().clone();
+        cx.spawn_in(window, async move |entity, cx| {
+            let current = |p: &Player| {
+                p.generation == generation
+                    && match &p.native {
+                        Some(n) => p.access == Access::Active && n.user_id() == user,
+                        None => p.access == Access::Checking,
+                    }
+            };
+            let Ok(Some(parent)) =
+                entity.update_in(cx, |p, w, _| current(p).then(|| AuthView::parent(w)))
+            else {
+                return;
+            };
+            // Creating a WebView2 controller pumps Windows messages. Never hold
+            // a GPUI entity borrow over creation, polling, or destruction.
+            let (events, rx) = async_channel::unbounded();
+            #[cfg(test)]
+            if store.fixture.is_some() {
+                let _ = events.try_send(AuthEvent::Token(Ok(Token {
+                    access_token: crate::vk::tests::TOKEN.into(),
+                    expires_at: None,
+                })));
+            }
+            let view = if rx.is_empty() {
+                parent
+                    .and_then(|hwnd| {
+                        AuthView::for_renewal(hwnd, settings, events, profile.as_deref())
+                    })
+                    .ok()
+            } else {
+                None
+            };
+            let started = std::time::Instant::now();
+            let token = loop {
+                if !entity.update_in(cx, |p, _, _| current(p)).unwrap_or(false) {
+                    return;
+                }
+                match rx.try_recv() {
+                    Ok(AuthEvent::Token(Ok(token))) => break Ok(token),
+                    Ok(AuthEvent::Token(Err(AuthError::Network | AuthError::Format))) => {
+                        break Err(Error::Network);
+                    }
+                    Ok(AuthEvent::Token(Err(_))) => break Err(Error::Auth),
+                    Ok(AuthEvent::LoadFailed) => break Err(Error::Network),
+                    _ => {}
+                }
+                let Some(view) = &view else {
+                    break Err(Error::Network);
+                };
+                if started.elapsed() > Duration::from_secs(12) {
+                    break Err(if view.needs_interaction() {
+                        Error::Auth
+                    } else {
+                        Error::Network
+                    });
+                }
+                view.poll_renewal();
+                timer.timer(Duration::from_millis(200)).await;
+            };
+            drop(view);
+            let candidate = timer
+                .spawn(async move {
+                    let token = token?;
+                    let session = Session::web(&token.access_token, token.expires_at)?;
+                    Client::renew(session, user, &store)
+                })
+                .await;
+            let _ = entity.update_in(cx, |p, w, cx| {
+                // In particular, never persist a late response after logout.
+                if current(p) {
+                    p.finish_renewal(candidate, w, cx);
+                }
+            });
+        })
+        .detach();
     }
 
     pub(super) fn access_action(
@@ -49,6 +134,11 @@ impl Player {
         if self.access == Access::Authorizing && matches!(action, AccessAction::Cancel) {
             self.cancel_login(window, cx);
             return;
+        }
+        if matches!(action, AccessAction::Login)
+            && self.native.as_ref().is_some_and(|n| n.needs_login())
+        {
+            self.reset_session(cx);
         }
         if self.access != Access::Guest || self.settings.logout == Logout::Clearing {
             return;
@@ -230,7 +320,7 @@ impl Player {
                 self.access = Access::Checking;
                 self.login_error = None;
                 cx.notify();
-                self.sign_in(window, cx, move || {
+                self.sign_in(window, cx, false, move || {
                     let session = Session::web(&token.access_token, token.expires_at)?;
                     Client::login(session).map(Some)
                 });
@@ -248,6 +338,7 @@ impl Player {
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
+        restoring: bool,
         job: impl FnOnce() -> Result<Option<Client>, Error> + Send + 'static,
     ) {
         self.generation += 1;
@@ -273,6 +364,17 @@ impl Player {
                         }
                     }
                     Ok(None) => {}
+                    Err(Error::Auth) if restoring => {
+                        // Only a previously verified identity may be restored silently.
+                        if let Ok(Some(session)) = p.store.load()
+                            && let Some(user) = session.user_id()
+                        {
+                            p.access = Access::Checking;
+                            p.renew_session(user, window, cx);
+                        } else {
+                            p.login_error = Some(Error::Auth.message());
+                        }
+                    }
                     Err(Error::Access) => {
                         p.login_error = Some("VK не разрешил этому аккаунту доступ к музыке.");
                     }
