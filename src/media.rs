@@ -2,13 +2,16 @@
 use crate::playback::{Control, Playback, Queue, Repeat, SaveState, SearchTrack, Track};
 use std::sync::{
     Arc,
-    atomic::{AtomicU8, Ordering},
+    atomic::{AtomicIsize, AtomicU8, Ordering},
 };
 use windows::{
     Foundation::{TimeSpan, TypedEventHandler, Uri},
     Media::{
         Core::MediaSource,
-        Playback::{MediaPlaybackState, MediaPlayer},
+        Playback::{
+            MediaCommandEnablingRule, MediaPlaybackCommandManagerNextReceivedEventArgs,
+            MediaPlaybackCommandManagerPreviousReceivedEventArgs, MediaPlaybackState, MediaPlayer,
+        },
     },
 };
 use windows_core::HSTRING;
@@ -23,16 +26,18 @@ const TICKS: f64 = 10_000_000.0;
 struct Stream {
     player: MediaPlayer,
     event: Arc<AtomicU8>,
+    skips: Arc<AtomicIsize>,
     resume_at: Option<f64>,
 }
 
 impl Stream {
-    fn open(url: &str, volume: f64, seconds: f64) -> windows_core::Result<Self> {
+    fn open(url: &str, volume: f64, seconds: f64, can_skip: bool) -> windows_core::Result<Self> {
         let uri = Uri::CreateUri(&HSTRING::from(url))?;
         let source = MediaSource::CreateFromUri(&uri)?;
         let stream = Self {
             player: MediaPlayer::new()?,
             event: Arc::default(),
+            skips: Arc::default(),
             resume_at: (seconds > 0.).then_some(seconds),
         };
         stream.player.SetVolume(volume)?;
@@ -62,10 +67,52 @@ impl Stream {
         }
         stream.player.SetAutoPlay(false)?;
         stream.player.SetSource(&source)?;
+        if can_skip {
+            // Older Windows installations may not expose the command manager.
+            // Missing media keys must never prevent audio playback.
+            let _ = stream.enable_skips();
+        }
         if stream.resume_at.is_none() {
             stream.player.Play()?;
         }
         Ok(stream)
+    }
+
+    // Windows sees one MediaSource, while the actual playlist lives in Deck.
+    // Keep the default play/pause integration. Only override Next and Previous.
+    // WinRT callbacks never touch GPUI or close the player on the event thread.
+    fn enable_skips(&self) -> windows_core::Result<()> {
+        let commands = self.player.CommandManager()?;
+        let next = self.skips.clone();
+        commands.NextReceived(&TypedEventHandler::<
+            _,
+            MediaPlaybackCommandManagerNextReceivedEventArgs,
+        >::new(move |_, args| {
+            let args = args.ok()?;
+            if !args.Handled()? {
+                args.SetHandled(true)?;
+                next.fetch_add(1, Ordering::Release);
+            }
+            Ok(())
+        }))?;
+        let previous = self.skips.clone();
+        commands.PreviousReceived(&TypedEventHandler::<
+            _,
+            MediaPlaybackCommandManagerPreviousReceivedEventArgs,
+        >::new(move |_, args| {
+            let args = args.ok()?;
+            if !args.Handled()? {
+                args.SetHandled(true)?;
+                previous.fetch_sub(1, Ordering::Release);
+            }
+            Ok(())
+        }))?;
+        commands
+            .NextBehavior()?
+            .SetEnablingRule(MediaCommandEnablingRule::Always)?;
+        commands
+            .PreviousBehavior()?
+            .SetEnablingRule(MediaCommandEnablingRule::Always)
     }
 
     // MediaPlayer opens the source asynchronously. Wait for the timeline
@@ -224,7 +271,13 @@ impl Deck {
             // Restored tracks have metadata but need a fresh VK stream.
             return true;
         };
-        self.stream = Stream::open(url.as_str(), self.volume, self.position).ok();
+        self.stream = Stream::open(
+            url.as_str(),
+            self.volume,
+            self.position,
+            self.order.len() > 1,
+        )
+        .ok();
         if self.stream.is_none() {
             self.stream_failed();
         }
@@ -304,17 +357,27 @@ impl Deck {
             && self.play(index)
     }
 
-    fn next(&self, auto: bool) -> Option<usize> {
+    fn after_end(&self) -> Option<usize> {
         if self.order.is_empty() {
             return None;
         }
-        if auto && self.repeat == Repeat::Audio {
+        if self.repeat == Repeat::Audio {
             return Some(self.cursor);
         }
         if self.cursor + 1 < self.order.len() {
             return Some(self.cursor + 1);
         }
-        (!auto || self.repeat == Repeat::Queue).then_some(0)
+        (self.repeat == Repeat::Queue).then_some(0)
+    }
+
+    // Both the player buttons and system media keys follow the current shuffle
+    // order, wrap at either end and override repeat-one.
+    fn skip_by(&mut self, steps: isize) {
+        let len = self.order.len();
+        if len > 1 {
+            let offset = steps.rem_euclid(len as isize) as usize;
+            self.play((self.cursor + offset) % len);
+        }
     }
 
     pub fn control(&mut self, control: Control) {
@@ -337,16 +400,8 @@ impl Deck {
                     let _ = stream.player.SetVolume(self.volume);
                 }
             }
-            Control::Next => {
-                if let Some(cursor) = self.next(false) {
-                    self.play(cursor);
-                }
-            }
-            Control::Previous => {
-                if !self.order.is_empty() {
-                    self.play((self.cursor + self.order.len() - 1) % self.order.len());
-                }
-            }
+            Control::Next => self.skip_by(1),
+            Control::Previous => self.skip_by(-1),
             Control::Toggle => {
                 if self.waiting || self.stream.as_ref().is_some_and(|s| s.resume_at.is_some()) {
                     self.waiting = false;
@@ -410,12 +465,20 @@ impl Deck {
     }
 
     pub fn snapshot(&mut self) -> Playback {
-        if let Some(stream) = &mut self.stream {
+        let skips = self
+            .stream
+            .as_ref()
+            .map_or(0, |s| s.skips.swap(0, Ordering::AcqRel));
+        if skips != 0 && self.order.len() > 1 {
+            // A manual skip wins over a simultaneous MediaEnded, even on repeat-one.
+            // Combine rapid presses so intermediate tracks do not briefly play.
+            self.skip_by(skips);
+        } else if let Some(stream) = &mut self.stream {
             match stream.event.swap(0, Ordering::AcqRel) {
                 ENDED => {
                     self.stream = None;
                     self.position = 0.;
-                    if let Some(cursor) = self.next(true) {
+                    if let Some(cursor) = self.after_end() {
                         self.play(cursor);
                     }
                 }
@@ -498,7 +561,7 @@ mod tests {
             deck.order = vec![0, 1, 2];
             deck.cursor = 2;
             assert_eq!(
-                deck.next(true),
+                deck.after_end(),
                 match expected {
                     Repeat::None => None,
                     Repeat::Queue => Some(0),
@@ -524,18 +587,42 @@ mod tests {
     }
 
     #[test]
+    fn manual_skip_follows_the_queue_and_ignores_a_single_track() {
+        let mut deck = Deck {
+            rows: vec![SearchTrack::default(); 3],
+            order: vec![2, 0, 1],
+            shuffled: true,
+            ..Default::default()
+        };
+        deck.rows[1].track.id = "second".into();
+        deck.skip_by(2);
+        assert_eq!(deck.current().unwrap().track.id, "second");
+        deck.skip_by(-2);
+        assert_eq!(deck.cursor, 0);
+        deck.order.truncate(1);
+        deck.position = 12.;
+        deck.control(Control::Next);
+        deck.control(Control::Previous);
+        assert_eq!(deck.position, 12.);
+    }
+
+    #[test]
     fn repeat_one_does_not_override_manual_skip() {
         let mut deck = Deck {
-            order: vec![0, 1, 2],
+            rows: vec![SearchTrack::default(); 3],
+            order: vec![2, 0, 1],
             cursor: 2,
             ..Default::default()
         };
-        assert_eq!(deck.next(true), None);
+        assert_eq!(deck.after_end(), None);
         deck.control(Control::Repeat);
-        assert_eq!(deck.next(true), Some(0));
+        assert_eq!(deck.after_end(), Some(0));
         deck.control(Control::Repeat);
-        assert_eq!(deck.next(true), Some(2));
-        assert_eq!(deck.next(false), Some(0));
+        assert_eq!(deck.after_end(), Some(2));
+        deck.control(Control::Next);
+        assert_eq!(deck.cursor, 0);
+        deck.control(Control::Previous);
+        assert_eq!(deck.cursor, 2);
     }
 
     #[test]
@@ -569,6 +656,83 @@ mod tests {
         wav.resize(44 + len as usize, 0);
         std::fs::write(&file, wav).unwrap();
         file
+    }
+
+    #[test]
+    #[ignore = "uses a private Windows media session and three silent tracks"]
+    fn windows_system_media_keys() -> windows_core::Result<()> {
+        use windows::Media::Control::GlobalSystemMediaTransportControlsSessionManager;
+        use windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
+        use windows_core::PCWSTR;
+
+        // Never send keys to the foreground app or to another audio session.
+        let id = HSTRING::from(format!("Belyash.MediaKeyTest.P{}", std::process::id()));
+        unsafe {
+            SetCurrentProcessExplicitAppUserModelID(PCWSTR(id.as_ptr()))?;
+        }
+        let exe = std::env::current_exe().unwrap();
+        let name = exe.file_name().unwrap().to_string_lossy();
+        let manager = GlobalSystemMediaTransportControlsSessionManager::RequestAsync()?.join()?;
+        let own_session = || {
+            let sessions = manager.GetSessions().ok()?;
+            (0..sessions.Size().ok()?).find_map(|index| {
+                let session = sessions.GetAt(index).ok()?;
+                let app = session.SourceAppUserModelId().ok()?;
+                let file = app.to_string_lossy();
+                (app == id || file.rsplit('\\').next()?.eq_ignore_ascii_case(&name))
+                    .then_some(session)
+            })
+        };
+        assert!(own_session().is_none());
+        let file = silent_wav(25);
+        let mut source = crate::vk::Source::default();
+        source.stream = Some(url::Url::from_file_path(&file).unwrap());
+        let row = SearchTrack {
+            source: Some(Arc::new(source)),
+            ..Default::default()
+        };
+        let mut tracks = vec![row; 3];
+        for (i, track) in tracks.iter_mut().enumerate() {
+            track.track.id = format!("42_{i}");
+            track.track.duration = 25.;
+        }
+        let mut deck = Deck::with_modes(false, Repeat::Audio);
+        deck.control(Control::Volume(0.));
+        assert!(deck.start(&tracks, 0, "Test", false));
+        let ready = |deck: &mut Deck, index: usize, playing: bool| {
+            let started = Instant::now();
+            loop {
+                let state = deck.snapshot();
+                if deck.cursor == index
+                    && state.playing == playing
+                    && state.can_seek
+                    && let Some(session) = own_session()
+                    && let Ok(controls) = session.GetPlaybackInfo().and_then(|info| info.Controls())
+                    && controls.IsNextEnabled().unwrap_or(false)
+                    && controls.IsPreviousEnabled().unwrap_or(false)
+                {
+                    return session;
+                }
+                assert!(
+                    started.elapsed() < Duration::from_secs(5),
+                    "Expected track {index}, playing={playing}. Actual track {}, playing={}, session={}",
+                    deck.cursor,
+                    state.playing,
+                    own_session().is_some()
+                );
+                thread::sleep(Duration::from_millis(40));
+            }
+        };
+        assert!(ready(&mut deck, 0, true).TrySkipNextAsync()?.join()?);
+        assert!(ready(&mut deck, 1, true).TryPauseAsync()?.join()?);
+        assert!(ready(&mut deck, 1, false).TryPlayAsync()?.join()?);
+        assert!(ready(&mut deck, 1, true).TrySkipPreviousAsync()?.join()?);
+        assert!(ready(&mut deck, 0, true).TrySkipPreviousAsync()?.join()?);
+        assert!(ready(&mut deck, 2, true).TrySkipNextAsync()?.join()?);
+        ready(&mut deck, 0, true);
+        drop(deck);
+        std::fs::remove_file(file).unwrap();
+        Ok(())
     }
 
     #[test]
@@ -646,7 +810,7 @@ mod tests {
     fn windows_plays_silent_wav_to_completion() {
         let file = silent_wav(1);
         let uri = url::Url::from_file_path(&file).unwrap();
-        let result = Stream::open(uri.as_str(), 0.0, 0.).map(|stream| {
+        let result = Stream::open(uri.as_str(), 0.0, 0., false).map(|stream| {
             let start = Instant::now();
             while stream.event.load(Ordering::Acquire) == 0
                 && start.elapsed() < Duration::from_secs(8)

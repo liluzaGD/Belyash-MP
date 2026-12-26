@@ -2,7 +2,7 @@ use super::*;
 use crate::{
     auth::Session,
     vk::{Client, Error},
-    web_auth::{AuthError, AuthEvent, AuthView, LOGIN_URL, Token},
+    web_auth::{AuthError, AuthEvent, AuthView, Token},
 };
 
 const LOGIN_TOP: f32 = 68.;
@@ -91,7 +91,11 @@ impl Player {
                         break Err(Error::Network);
                     }
                     Ok(AuthEvent::Token(Err(_))) => break Err(Error::Auth),
-                    Ok(AuthEvent::LoadFailed) => break Err(Error::Network),
+                    Ok(AuthEvent::LoadFailed { id, .. })
+                        if view.as_ref().is_some_and(|v| v.current_navigation(id)) =>
+                    {
+                        break Err(Error::Network);
+                    }
                     _ => {}
                 }
                 let Some(view) = &view else {
@@ -224,11 +228,11 @@ impl Player {
                 return;
             }
         };
-        if view.open(LOGIN_URL, bounds).is_err() {
+        if view.open_login(bounds).is_err() {
             drop(view);
             self.access = Access::Guest;
             self.login_error =
-                Some("Не удалось открыть форму VK. Проверь подключение и попробуй ещё раз.");
+                Some("WebView2 не смог показать окно входа. Перезапусти плеер и обнови WebView2.");
             cx.notify();
             return;
         }
@@ -244,21 +248,21 @@ impl Player {
                             return false;
                         }
                         match event {
-                            AuthEvent::Token(result)
-                                if player.access == Access::Authorizing =>
-                            {
+                            AuthEvent::Token(result) if player.access == Access::Authorizing => {
                                 player.finish_token(result, window, cx);
                             }
-                            AuthEvent::LoadFailed if player.access == Access::Authorizing => {
-                                player.login_view = None;
-                                player.generation += 1;
-                                player.access = Access::Guest;
-                                player.login_error = Some(
-                                    "Не удалось открыть форму VK. Проверь подключение и попробуй ещё раз.",
-                                );
-                                let focus = player.focus.clone();
-                                window.focus(&focus, cx);
-                                cx.notify();
+                            AuthEvent::LoadFailed { id, reason }
+                                if player.access == Access::Authorizing =>
+                            {
+                                if let Some(message) = player
+                                    .login_view
+                                    .as_ref()
+                                    .and_then(|view| view.login_failure(id, reason))
+                                {
+                                    player.cancel_login(window, cx);
+                                    player.login_error = Some(message);
+                                    return false;
+                                }
                             }
                             _ => {}
                         }
@@ -602,17 +606,20 @@ impl Player {
                     .text_color(rgb(c.secondary))
                     .child(detail),
             )
-            .when_some(self.login_error, |v, message| {
-                v.child(
-                    div()
-                        .px(px(14.))
-                        .py(px(10.))
-                        .rounded(px(tokens::R_XS))
-                        .bg(rgb(c.warning))
-                        .text_color(rgb(c.danger))
-                        .child(message),
-                )
-            });
+            .when_some(
+                self.login_error.filter(|_| !self.updates.busy()),
+                |v, message| {
+                    v.child(
+                        div()
+                            .px(px(14.))
+                            .py(px(10.))
+                            .rounded(px(tokens::R_XS))
+                            .bg(rgb(c.warning))
+                            .text_color(rgb(c.danger))
+                            .child(message),
+                    )
+                },
+            );
         if login {
             let enter = button("login", "Войти через VK", Action::Access(Login), true, cx)
                 .w_full()
@@ -666,7 +673,7 @@ impl Player {
                     .child("Вход через официальную форму VK.\nСеанс сохранится на этом компьютере.")));
         }
         if guest && !clearing {
-            content = content.children(self.update_prompt(cx));
+            content = content.children(self.guest_updates(cx));
         }
         let card = div()
             .flex()
@@ -732,7 +739,7 @@ thread_local! {
 }
 #[cfg(test)]
 #[test]
-#[ignore = "opens and cancels the VK login view twice using an empty, isolated WebView2 profile"]
+#[ignore = "waits for the live VK form and reopens it using an isolated WebView2 profile"]
 fn login_open_cancel_reopen() {
     // Go through the actual Win32 mouse-up handler: a direct call to act()
     // would bypass the nested message loop that originally triggered the crash.
@@ -791,7 +798,9 @@ fn login_open_cancel_reopen() {
             timer.timer(Duration::from_millis(850)).await;
             let mut opens = 0;
             let mut waiting = false;
-            for _ in 0..80 {
+            let visible = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let mut consecutive = 0;
+            for _ in 0..270 {
                 timer.timer(Duration::from_millis(120)).await;
                 let Ok(stop) = handle.update(cx, |p, w, cx| {
                     if !waiting && p.access == Access::Guest {
@@ -808,6 +817,23 @@ fn login_open_cancel_reopen() {
                         waiting = true;
                     } else if waiting && p.access == Access::Authorizing && p.login_view.is_some() {
                         p.layout_login(w);
+                        // First wait for visible controls on a stable page. The old
+                        // test closed the view before the initial redirect failed.
+                        // On the second attempt, exercise immediate cancellation.
+                        if opens == 0 {
+                            if visible.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                                consecutive += 1;
+                            } else {
+                                consecutive = 0;
+                            }
+                            if consecutive < 8 {
+                                p.login_view
+                                    .as_ref()
+                                    .unwrap()
+                                    .check_login_form(visible.clone());
+                                return false;
+                            }
+                        }
                         p.act(Action::Access(AccessAction::Cancel), w, cx);
                         if p.access != Access::Guest || p.login_view.is_some() {
                             return true;
@@ -819,7 +845,7 @@ fn login_open_cancel_reopen() {
                             return true;
                         }
                     } else if waiting && p.access == Access::Guest && p.login_error.is_some() {
-                        eprintln!("Login view returned an error");
+                        eprintln!("Login view returned an error: {:?}", p.login_error);
                         return true;
                     }
                     false
@@ -842,6 +868,6 @@ fn login_open_cancel_reopen() {
     }
     assert!(
         success.get(),
-        "could not open and close a second login view"
+        "could not display the VK sign-in controls and reopen the login view"
     );
 }

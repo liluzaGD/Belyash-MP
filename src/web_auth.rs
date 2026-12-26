@@ -1,6 +1,6 @@
 //! Auth-only WebView2 login surface. It obtains the official VK web session
 //! token and is destroyed after authentication; music UI and playback stay native.
-use std::fs;
+use std::{fs, rc::Rc};
 
 use anyhow::{Context, Result};
 use async_channel::Sender;
@@ -11,10 +11,8 @@ use url::Url;
 use webview2_com::{
     ClearBrowsingDataCompletedHandler,
     Microsoft::Web::WebView2::Win32::{
-        COREWEBVIEW2_BROWSING_DATA_KINDS_ALL_SITE,
-        COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED, ICoreWebView2_13, ICoreWebView2Profile2,
+        COREWEBVIEW2_BROWSING_DATA_KINDS_ALL_SITE, ICoreWebView2_13, ICoreWebView2Profile2,
     },
-    NavigationCompletedEventHandler,
 };
 use windows_core::Interface;
 use wry::{
@@ -24,7 +22,13 @@ use wry::{
 
 use crate::{auth::valid_token, theme::Settings};
 
-pub const LOGIN_URL: &str = "https://vk.com/login?to=audio";
+mod navigation;
+use navigation::{Failure, Navigation};
+
+// Use VK's compact sign-in page. The desktop /login?to=audio route can abort
+// its initial document and redirect to an empty home page in WebView2.
+const LOGIN_URL: &str = "https://m.vk.com/login";
+const BACKUP_LOGIN_URL: &str = "https://m.vk.ru/login";
 
 const AUTH_SCRIPT: &str = concat!(include_str!("web_auth.js"), "(false)");
 const RENEW_SCRIPT: &str = concat!(include_str!("web_auth.js"), "(true)");
@@ -79,12 +83,13 @@ impl AuthError {
 
 pub enum AuthEvent {
     Token(std::result::Result<Token, AuthError>),
-    LoadFailed,
+    LoadFailed { id: u64, reason: Failure },
     Cleared(bool),
 }
 
 pub struct AuthView {
     view: WebView,
+    navigation: Rc<Navigation>,
     events: Sender<AuthEvent>,
     _profile: WebContext,
 }
@@ -163,31 +168,10 @@ impl AuthView {
             .build_as_child(&window)
             .context("Не удалось запустить Microsoft Edge WebView2.")?;
 
-        let core = view.webview();
-        let navigation_events = events.clone();
-        // The controller owns the callbacks. They only send messages to the GPUI thread.
-        unsafe {
-            core.add_NavigationCompleted(
-                &NavigationCompletedEventHandler::create(Box::new(move |_, args| {
-                    if let Some(args) = args {
-                        let mut success = false.into();
-                        let mut error = Default::default();
-                        args.IsSuccess(&mut success)?;
-                        args.WebErrorStatus(&mut error)?;
-                        if !success.as_bool()
-                            && error != COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED
-                        {
-                            let _ = navigation_events.try_send(AuthEvent::LoadFailed);
-                        }
-                    }
-                    Ok(())
-                })),
-                &mut 0,
-            )?;
-        }
-
+        let navigation = Navigation::watch(&view.webview(), events.clone())?;
         let this = Self {
             view,
+            navigation,
             events,
             _profile: profile,
         };
@@ -208,17 +192,51 @@ impl AuthView {
         });
     }
 
-    pub fn open(&self, url: &str, bounds: Rect) -> Result<()> {
+    pub fn open_login(&self, bounds: Rect) -> Result<()> {
         self.view.set_bounds(bounds)?;
-        self.view.load_url(url)?;
+        self.view.load_url(LOGIN_URL)?;
         self.view.set_visible(true)?;
         let _ = self.view.focus();
         Ok(())
     }
 
+    pub fn current_navigation(&self, id: u64) -> bool {
+        self.navigation.is_current(id)
+    }
+
+    // Called on the GPUI thread after WebView2 has returned from its callback.
+    // Only replay the initial GET. Never replay a form submission or its URL.
+    pub fn login_failure(&self, id: u64, reason: Failure) -> Option<&'static str> {
+        if !self.current_navigation(id) {
+            return None;
+        }
+        if self.navigation.retry_initial(reason) && self.view.load_url(BACKUP_LOGIN_URL).is_ok() {
+            #[cfg(test)]
+            eprintln!("Using alternate VK login page");
+            return None;
+        }
+        Some(reason.message())
+    }
+
     pub fn set_bounds(&self, bounds: Rect) -> Result<()> {
         self.view.set_bounds(bounds)?;
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub fn check_login_form(&self, ready: std::sync::Arc<std::sync::atomic::AtomicBool>) {
+        // Empty test profile. Check visibility only, never inspect field values.
+        let _ = self.view.evaluate_script_with_callback(
+            r#"(() => {
+                if (!/^(?:www\.|m\.|id\.)?vk\.(com|ru)$/.test(location.hostname)) return false;
+                const visible = el => el.getClientRects().length > 0 &&
+                    getComputedStyle(el).visibility === "visible";
+                const inputs = [...document.querySelectorAll('input:not([type=hidden]),iframe')].some(visible);
+                const buttons = [...document.querySelectorAll('button,[role=button]')].some(visible);
+                return inputs && buttons;
+            })()"#,
+            move |value| ready.store(value == "true", std::sync::atomic::Ordering::Relaxed),
+        );
     }
 
     // Only the player's private WebView2 profile is involved. Wait for completion
@@ -347,6 +365,7 @@ mod tests {
     #[test]
     fn allows_official_vk_origins() {
         assert!(is_vk_url(LOGIN_URL));
+        assert!(is_vk_url(BACKUP_LOGIN_URL));
         assert!(is_vk_url("https://vk.com/audio"));
         assert!(is_vk_url("https://m.vk.ru/audio"));
         assert!(is_vk_url("https://ID.VK.COM/auth"));

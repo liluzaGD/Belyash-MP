@@ -286,6 +286,70 @@ impl Player {
         }
     }
 
+    // Keep a manual check on the login card even when the automatic check
+    // found nothing, failed, or the user dismissed a previously offered update.
+    pub(super) fn guest_updates(&self, cx: &Context<Self>) -> Option<Div> {
+        let state = &self.updates;
+        if (state.busy() || state.available().is_some())
+            && let Some(prompt) = self.update_prompt(cx)
+        {
+            return Some(prompt);
+        }
+        state.repo.as_ref()?;
+        let c = palette(cx);
+        let version = updates::display_version(CURRENT);
+        let mut footer = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .border_t_1()
+            .border_color(rgb(c.stroke))
+            .pt(px(12.))
+            .text_size(type_size::META)
+            .text_color(rgb(c.muted));
+        let row = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .flex_wrap()
+            .gap(px(6.));
+        if state.checking {
+            return Some(
+                footer.child(
+                    row.h(px(34.))
+                        .child(format!("v{version}"))
+                        .child("Проверяем обновления…"),
+                ),
+            );
+        }
+        let (caption, label, action) = if let Some(package) = state.available() {
+            // "Later" hides the large prompt. Keep the download one click away.
+            (
+                format!("Доступна v{}", package.version),
+                "Скачать и обновить",
+                UpdateAction::Install,
+            )
+        } else {
+            let caption = match state.result {
+                Some(Ok(Report::Current)) if state.updated => format!("v{version} · Обновлено"),
+                Some(Ok(Report::Current)) => format!("v{version} · Актуальна"),
+                _ => format!("v{version}"),
+            };
+            (caption, "Проверить обновления", UpdateAction::Check)
+        };
+        let control = button("guest-update", label, Action::Update(action), false, cx)
+            .h(px(34.))
+            .px(px(11.))
+            .text_size(type_size::META)
+            .child(Icon::Refresh.render(15., c.secondary));
+        footer = footer.child(row.child(caption).child(control));
+        if state.error.is_some() || matches!(state.result, Some(Err(_))) {
+            footer = footer.child(div().text_color(rgb(c.danger)).child(state.status()));
+        }
+        Some(footer)
+    }
+
     pub(super) fn update_prompt(&self, cx: &Context<Self>) -> Option<Div> {
         let state = &self.updates;
         if self.page == Page::Settings && self.access == Access::Active {
@@ -361,6 +425,8 @@ impl Player {
                             "update-get",
                             if state.error.is_some() {
                                 "Повторить"
+                            } else if self.access == Access::Guest {
+                                "Скачать и обновить"
                             } else {
                                 "Обновить"
                             },
@@ -516,4 +582,106 @@ impl Player {
         }
         block
     }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "opens a guest GPUI window and checks the public release without a VK session"]
+fn guest_update_before_login() {
+    // The test executable cannot launch the installer. Exercise the same
+    // actions as the login card, including a retry after a failed check.
+    assert!(
+        !std::env::current_exe()
+            .unwrap()
+            .file_name()
+            .unwrap()
+            .eq_ignore_ascii_case(std::ffi::OsStr::new("Belyash MP.exe"))
+    );
+    let success = Rc::new(Cell::new(false));
+    let passed = success.clone();
+    application().run(move |cx| {
+        let opening = cx.open_window(
+            WindowOptions {
+                focus: false,
+                window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                    None,
+                    size(px(900.), px(600.)),
+                    cx,
+                ))),
+                ..Default::default()
+            },
+            move |w, cx| {
+                cx.new(|cx| {
+                    let path = std::env::temp_dir()
+                        .join(format!("belyash-guest-{:016x}.bin", fastrand::u64(..)));
+                    let mut player = Player::with_store(w, cx, crate::auth::Store::at(path));
+                    player.updates.repo = None; // suppress the scheduled check for this fixture
+                    player
+                })
+            },
+        );
+        let timer = cx.background_executor().clone();
+        cx.spawn(async move |cx| {
+            let handle = opening.await.unwrap();
+            let mut requested = false;
+            for _ in 0..180 {
+                timer.timer(Duration::from_millis(100)).await;
+                let done = handle
+                    .update(cx, |p, w, cx| {
+                        if p.access != Access::Guest || p.updates.checking {
+                            return false;
+                        }
+                        let repo = Repository::parse("liluzaGD/Belyash-MP").unwrap();
+                        if !requested {
+                            p.updates.repo = Some(repo);
+                            p.login_error = Some("VK недоступен");
+                            p.updates.result = Some(Err(CheckError::Network));
+                            assert!(p.guest_updates(cx).is_some());
+                            p.act(Action::Update(UpdateAction::Check), w, cx);
+                            requested = p.updates.checking;
+                            return false;
+                        }
+                        assert!(matches!(p.updates.result, Some(Ok(_))));
+                        let release = serde_json::json!({
+                            "tag_name":"v1.3", "draft":false, "prerelease":false,
+                            "assets":[{"name":"Belyash-MP-Setup.exe","state":"uploaded","size":10,
+                                       "digest":format!("sha256:{}", "ab".repeat(32))}]
+                        });
+                        p.updates.result =
+                            Some(repo.compare(release.to_string().as_bytes(), "1.2.1"));
+                        assert!(p.update_prompt(cx).is_some());
+                        p.act(Action::Update(UpdateAction::Later), w, cx);
+                        assert!(p.update_prompt(cx).is_none() && p.guest_updates(cx).is_some());
+                        p.act(Action::Update(UpdateAction::Install), w, cx);
+                        assert!(p.updates.busy() && p.guest_updates(cx).is_some());
+                        p.act(Action::Access(AccessAction::Login), w, cx);
+                        assert!(
+                            p.access == Access::Guest
+                                && p.login_view.is_none()
+                                && !p.store.exists()
+                        );
+                        p.act(Action::Update(UpdateAction::Stop), w, cx);
+                        passed.set(
+                            p.updates
+                                .transfer
+                                .as_ref()
+                                .unwrap()
+                                .cancel
+                                .load(Ordering::Acquire),
+                        );
+                        true
+                    })
+                    .unwrap();
+                if done {
+                    break;
+                }
+            }
+            let _ = handle.update(cx, |_, w, _| w.remove_window());
+        })
+        .detach();
+    });
+    assert!(
+        success.get(),
+        "guest update check, install or cancellation failed"
+    );
 }

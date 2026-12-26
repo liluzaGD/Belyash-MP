@@ -276,7 +276,7 @@ mod tests {
         assert!(deck.queue().partial);
         assert_eq!(deck.queue().title, "Подборка");
         assert_eq!(deck.order, [2, 0, 1]);
-        assert_eq!(deck.next(false), Some(2));
+        assert_eq!(deck.after_end(), Some(2));
         deck.control(Control::Seek(0.875));
         assert_eq!(deck.snapshot().position, 175.);
         deck.control(Control::Shuffle);

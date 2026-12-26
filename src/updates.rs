@@ -130,7 +130,7 @@ impl Repository {
         self.compare(&bytes, CURRENT)
     }
 
-    fn compare(&self, bytes: &[u8], current: &str) -> Result<Report, CheckError> {
+    pub(crate) fn compare(&self, bytes: &[u8], current: &str) -> Result<Report, CheckError> {
         let release: Release = serde_json::from_slice(bytes).map_err(|_| CheckError::Malformed)?;
         if release.draft || release.prerelease {
             return Ok(Report::Current);
