@@ -1,12 +1,20 @@
 <div align="center">
   <img src="assets/belyash-mp.png" width="104" height="104" alt="Логотип Belyash MP">
-  <h1>Belyash music player v1.3</h1>
+  <h1>Belyash music player v1.3.1</h1>
   <p>Неофициальный плеер VK Музыки для Windows 10 и 11 x64</p>
   <p><strong><a href="https://github.com/liluzaGD/Belyash-MP/releases/latest/download/Belyash-MP-Setup.exe">Скачать для Windows x64</a></strong> · <a href="#обновления">Как обновиться</a> · <a href="#помощь-и-контакты">Помощь</a></p>
 </div>
 
 Слушайте свою музыку из VK, собирайте плейлисты и открывайте новые альбомы в одном окне. Belyash MP написан на Rust с интерфейсом на GPUI.
 
+
+## Что исправлено в v1.3.1
+
+Исправили зависание окна при запуске музыки и смене трека. Теперь Belyash MP открывает и закрывает аудиопотоки в отдельном потоке Windows. Пока трек загружается, можно отменить запуск кнопкой паузы или выбрать другую песню. При нескольких быстрых переключениях плеер пропускает промежуточные запросы и загружает последний выбранный трек.
+
+Если аудиоплеер Windows не отвечает 20 секунд, появится сообщение. Очередь останется на месте. Нажмите **Воспроизвести**, чтобы повторить попытку, или выберите другой трек.
+
+**Обновление с v1.3** доступно на экране входа и в **Настройках**. Нажмите **Проверить обновления** или [скачайте установщик для Windows x64](https://github.com/liluzaGD/Belyash-MP/releases/latest/download/Belyash-MP-Setup.exe).
 
 ## Что нового в v1.3
 
@@ -158,4 +166,4 @@ foreach ($case in 'embedded_onest_covers_player_text', 'native_branding', 'login
 }
 ```
 
-[Все версии](https://github.com/liluzaGD/Belyash-MP/releases) · [История изменений v1.2.1 → v1.3](https://github.com/liluzaGD/Belyash-MP/compare/v1.2.1...v1.3) · [Помощь и контакты](#помощь-и-контакты)
+[Все версии](https://github.com/liluzaGD/Belyash-MP/releases) · [История изменений v1.3 → v1.3.1](https://github.com/liluzaGD/Belyash-MP/compare/v1.3...v1.3.1) · [Помощь и контакты](#помощь-и-контакты)

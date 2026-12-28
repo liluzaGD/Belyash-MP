@@ -1,147 +1,13 @@
 //! Windows playback for HTTPS media returned by VK.
 use crate::playback::{Control, Playback, Queue, Repeat, SaveState, SearchTrack, Track};
-use std::sync::{
-    Arc,
-    atomic::{AtomicIsize, AtomicU8, Ordering},
-};
-use windows::{
-    Foundation::{TimeSpan, TypedEventHandler, Uri},
-    Media::{
-        Core::MediaSource,
-        Playback::{
-            MediaCommandEnablingRule, MediaPlaybackCommandManagerNextReceivedEventArgs,
-            MediaPlaybackCommandManagerPreviousReceivedEventArgs, MediaPlaybackState, MediaPlayer,
-        },
-    },
-};
-use windows_core::HSTRING;
+use std::sync::atomic::Ordering;
 
+mod audio;
 mod resume;
-
-const ENDED: u8 = 1;
-const FAILED: u8 = 2;
-const OPENED: u8 = 3;
-const TICKS: f64 = 10_000_000.0;
-
-struct Stream {
-    player: MediaPlayer,
-    event: Arc<AtomicU8>,
-    skips: Arc<AtomicIsize>,
-    resume_at: Option<f64>,
-}
-
-impl Stream {
-    fn open(url: &str, volume: f64, seconds: f64, can_skip: bool) -> windows_core::Result<Self> {
-        let uri = Uri::CreateUri(&HSTRING::from(url))?;
-        let source = MediaSource::CreateFromUri(&uri)?;
-        let stream = Self {
-            player: MediaPlayer::new()?,
-            event: Arc::default(),
-            skips: Arc::default(),
-            resume_at: (seconds > 0.).then_some(seconds),
-        };
-        stream.player.SetVolume(volume)?;
-        // Each stream has its own event slot, so a late callback cannot advance a new queue.
-        let ended = stream.event.clone();
-        stream
-            .player
-            .MediaEnded(&TypedEventHandler::new(move |_, _| {
-                ended.store(ENDED, Ordering::Release);
-                Ok(())
-            }))?;
-        let failed = stream.event.clone();
-        stream
-            .player
-            .MediaFailed(&TypedEventHandler::new(move |_, _| {
-                failed.store(FAILED, Ordering::Release);
-                Ok(())
-            }))?;
-        if stream.resume_at.is_some() {
-            let opened = stream.event.clone();
-            stream
-                .player
-                .MediaOpened(&TypedEventHandler::new(move |_, _| {
-                    let _ = opened.compare_exchange(0, OPENED, Ordering::AcqRel, Ordering::Acquire);
-                    Ok(())
-                }))?;
-        }
-        stream.player.SetAutoPlay(false)?;
-        stream.player.SetSource(&source)?;
-        if can_skip {
-            // Older Windows installations may not expose the command manager.
-            // Missing media keys must never prevent audio playback.
-            let _ = stream.enable_skips();
-        }
-        if stream.resume_at.is_none() {
-            stream.player.Play()?;
-        }
-        Ok(stream)
-    }
-
-    // Windows sees one MediaSource, while the actual playlist lives in Deck.
-    // Keep the default play/pause integration. Only override Next and Previous.
-    // WinRT callbacks never touch GPUI or close the player on the event thread.
-    fn enable_skips(&self) -> windows_core::Result<()> {
-        let commands = self.player.CommandManager()?;
-        let next = self.skips.clone();
-        commands.NextReceived(&TypedEventHandler::<
-            _,
-            MediaPlaybackCommandManagerNextReceivedEventArgs,
-        >::new(move |_, args| {
-            let args = args.ok()?;
-            if !args.Handled()? {
-                args.SetHandled(true)?;
-                next.fetch_add(1, Ordering::Release);
-            }
-            Ok(())
-        }))?;
-        let previous = self.skips.clone();
-        commands.PreviousReceived(&TypedEventHandler::<
-            _,
-            MediaPlaybackCommandManagerPreviousReceivedEventArgs,
-        >::new(move |_, args| {
-            let args = args.ok()?;
-            if !args.Handled()? {
-                args.SetHandled(true)?;
-                previous.fetch_sub(1, Ordering::Release);
-            }
-            Ok(())
-        }))?;
-        commands
-            .NextBehavior()?
-            .SetEnablingRule(MediaCommandEnablingRule::Always)?;
-        commands
-            .PreviousBehavior()?
-            .SetEnablingRule(MediaCommandEnablingRule::Always)
-    }
-
-    // MediaPlayer opens the source asynchronously. Wait for the timeline
-    // before seeking so no audio from the start leaks through on resume.
-    fn resume_opened(&mut self) -> windows_core::Result<()> {
-        let Some(seconds) = self.resume_at else {
-            return Ok(());
-        };
-        let session = self.player.PlaybackSession()?;
-        let duration = session.NaturalDuration()?.Duration;
-        if duration > 0 && session.CanSeek()? {
-            session.SetPosition(TimeSpan {
-                Duration: ((seconds * TICKS) as i64).min(duration.saturating_sub(1)),
-            })?;
-        }
-        self.player.Play()?;
-        self.resume_at = None;
-        Ok(())
-    }
-}
-
-impl Drop for Stream {
-    fn drop(&mut self) {
-        let _ = self.player.Pause();
-        let _ = self.player.Close();
-    }
-}
+use audio::{Command, ENDED, Engine, FAILED, Stream};
 
 pub struct Deck {
+    engine: Option<Engine>,
     stream: Option<Stream>,
     history: Option<resume::History>,
     position: f64,
@@ -161,6 +27,7 @@ pub struct Deck {
 impl Default for Deck {
     fn default() -> Self {
         Self {
+            engine: None,
             stream: None,
             history: None,
             position: 0.,
@@ -271,15 +138,20 @@ impl Deck {
             // Restored tracks have metadata but need a fresh VK stream.
             return true;
         };
-        self.stream = Stream::open(
-            url.as_str(),
-            self.volume,
-            self.position,
-            self.order.len() > 1,
-        )
-        .ok();
+        if self.engine.is_none() {
+            self.engine = Engine::spawn().ok();
+        }
+        self.stream = self.engine.as_ref().and_then(|engine| {
+            engine.open(
+                url.as_str(),
+                self.volume,
+                self.position,
+                self.order.len() > 1,
+            )
+        });
         if self.stream.is_none() {
-            self.stream_failed();
+            self.engine = None;
+            self.error = Some("Не удалось запустить аудиоплеер Windows. Повтори попытку.");
         }
         self.stream.is_some()
     }
@@ -396,31 +268,18 @@ impl Deck {
             }
             Control::Volume(value) => {
                 self.volume = value.clamp(0.0, 1.0);
-                if let Some(stream) = &self.stream {
-                    let _ = stream.player.SetVolume(self.volume);
+                if let Some(stream) = &mut self.stream {
+                    stream.send(Command::Volume(self.volume));
                 }
             }
             Control::Next => self.skip_by(1),
             Control::Previous => self.skip_by(-1),
             Control::Toggle => {
-                if self.waiting || self.stream.as_ref().is_some_and(|s| s.resume_at.is_some()) {
+                if self.waiting || self.stream.as_ref().is_some_and(|s| s.timeline.is_none()) {
                     self.waiting = false;
                     self.stream = None;
-                } else if let Some(stream) = &self.stream {
-                    let playing = stream
-                        .player
-                        .PlaybackSession()
-                        .and_then(|s| s.PlaybackState())
-                        .ok()
-                        == Some(MediaPlaybackState::Playing);
-                    let result = if playing {
-                        stream.player.Pause()
-                    } else {
-                        stream.player.Play()
-                    };
-                    if result.is_err() {
-                        self.error = Some("Ошибка воспроизведения Windows.");
-                    }
+                } else if let Some(stream) = &mut self.stream {
+                    stream.send(Command::Toggle);
                 } else if let Some(&index) = self.order.get(self.cursor) {
                     self.open_current(index);
                 }
@@ -428,22 +287,9 @@ impl Deck {
             Control::Seek(fraction) => {
                 let fraction = fraction.clamp(0., 1.);
                 let Some(row) = self.current() else { return };
-                let seconds = fraction * row.track.duration;
+                self.position = fraction * row.track.duration;
                 if let Some(stream) = &mut self.stream {
-                    if stream.resume_at.is_some() {
-                        stream.resume_at = Some(seconds);
-                        self.position = seconds;
-                    } else if let Ok(session) = stream.player.PlaybackSession()
-                        && let Ok(duration) = session.NaturalDuration()
-                        && duration.Duration > 0
-                    {
-                        let ticks = (duration.Duration as f64 * fraction) as i64;
-                        if session.SetPosition(TimeSpan { Duration: ticks }).is_ok() {
-                            self.position = ticks as f64 / TICKS;
-                        }
-                    }
-                } else {
-                    self.position = seconds;
+                    stream.send(Command::Seek(fraction));
                 }
                 self.checkpoint(true);
             }
@@ -474,7 +320,7 @@ impl Deck {
             // Combine rapid presses so intermediate tracks do not briefly play.
             self.skip_by(skips);
         } else if let Some(stream) = &mut self.stream {
-            match stream.event.swap(0, Ordering::AcqRel) {
+            match stream.poll() {
                 ENDED => {
                     self.stream = None;
                     self.position = 0.;
@@ -483,12 +329,20 @@ impl Deck {
                     }
                 }
                 FAILED => self.stream_failed(),
-                OPENED if stream.resume_opened().is_err() => self.stream_failed(),
+                _ if stream.timed_out() => {
+                    // Let the next attempt use a fresh worker even if a Windows
+                    // call is still blocked. Abandoned jobs cannot start playback.
+                    self.stream = None;
+                    self.engine = None;
+                    self.error = Some(
+                        "Аудиоплеер Windows не ответил. Нажми «Воспроизвести» или выбери другой трек.",
+                    );
+                }
                 _ => {}
             }
         }
         let mut state = Playback {
-            playing: self.waiting || self.stream.as_ref().is_some_and(|s| s.resume_at.is_some()),
+            playing: self.waiting || self.stream.is_some(),
             position: self.position,
             volume: Some(self.volume),
             can_skip: self.order.len() > 1,
@@ -511,18 +365,13 @@ impl Deck {
             });
         }
         if let Some(stream) = &self.stream
-            && stream.resume_at.is_none()
-            && let Ok(session) = stream.player.PlaybackSession()
+            && let Some(timeline) = stream.timeline
         {
-            state.playing = session.PlaybackState().ok() == Some(MediaPlaybackState::Playing);
-            state.position = session
-                .Position()
-                .map_or(self.position, |v| v.Duration as f64 / TICKS);
-            if let Ok(value) = session.NaturalDuration()
-                && value.Duration > 0
-            {
-                state.duration = value.Duration as f64 / TICKS;
-                state.can_seek = session.CanSeek().unwrap_or(false);
+            state.playing = timeline.playing;
+            state.position = stream.position().unwrap_or(self.position);
+            if timeline.duration > 0. {
+                state.duration = timeline.duration;
+                state.can_seek = timeline.can_seek;
             }
         }
         self.position = state.position;
@@ -535,6 +384,7 @@ impl Deck {
 mod tests {
     use super::*;
     use std::{
+        sync::Arc,
         thread,
         time::{Duration, Instant},
     };
@@ -659,11 +509,142 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "holds a local audio response open and switches to silent WAV playback"]
+    fn windows_switch_while_source_stalls() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let slow = format!("http://{}/waiting.wav", listener.local_addr().unwrap());
+        let file = silent_wav(15);
+        let fast = url::Url::from_file_path(&file).unwrap();
+        let tracks: Vec<_> = [slow.parse().unwrap(), fast.clone(), fast]
+            .into_iter()
+            .enumerate()
+            .map(|(i, url)| {
+                let mut row = SearchTrack::default();
+                row.track.id = format!("42_{i}");
+                row.track.duration = 15.;
+                let mut source = crate::vk::Source::default();
+                source.stream = Some(url);
+                row.source = Some(Arc::new(source));
+                row
+            })
+            .collect();
+        let mut deck = Deck::default();
+        deck.control(Control::Volume(0.));
+        let started = Instant::now();
+        assert!(deck.start(&tracks, 0, "Test", false));
+        let mut worst = started.elapsed();
+        let connection = loop {
+            if let Ok((socket, _)) = listener.accept() {
+                break socket;
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(8),
+                "local request did not start"
+            );
+            thread::sleep(Duration::from_millis(10));
+        };
+        // Simulate a server that accepts the connection and then never replies.
+        // Continue pumping the same functions used by the GPUI player for
+        // longer than Windows' hung-window detection interval.
+        for i in 0..110 {
+            let tick = Instant::now();
+            if i == 10 {
+                deck.control(Control::Next);
+                deck.control(Control::Previous);
+                assert!(deck.select(2, "42_2"));
+            }
+            let state = deck.snapshot();
+            if i >= 10 {
+                assert_eq!(state.track.unwrap().id.as_deref(), Some("42_2"));
+            }
+            worst = worst.max(tick.elapsed());
+            thread::sleep(Duration::from_millis(50));
+        }
+        drop(connection);
+        drop(listener);
+        eprintln!("Slowest start, switch or poll: {worst:?}");
+        assert!(worst < Duration::from_millis(500));
+        let after = Instant::now();
+        loop {
+            let state = deck.snapshot();
+            if state.playing && state.can_seek && state.position > 0. {
+                assert_eq!(state.track.unwrap().id.as_deref(), Some("42_2"));
+                break;
+            }
+            assert!(
+                after.elapsed() < Duration::from_secs(6),
+                "last selection did not play: {:?}",
+                deck.error
+            );
+            thread::sleep(Duration::from_millis(40));
+        }
+        drop(deck);
+        let _ = std::fs::remove_file(file);
+    }
+
+    #[test]
+    #[ignore = "plays two silent local WAVs with Windows Media Foundation"]
+    fn windows_automatic_and_manual_track_changes() {
+        let files = [silent_wav(1), silent_wav(15)];
+        let rows: Vec<_> = files
+            .iter()
+            .enumerate()
+            .map(|(i, file)| {
+                let mut row = SearchTrack::default();
+                row.track.id = format!("42_{i}");
+                row.track.duration = if i == 0 { 1. } else { 15. };
+                let mut source = crate::vk::Source::default();
+                source.stream = Some(url::Url::from_file_path(file).unwrap());
+                row.source = Some(Arc::new(source));
+                row
+            })
+            .collect();
+        let mut deck = Deck::default();
+        deck.control(Control::Volume(0.));
+        assert!(deck.start(&rows, 0, "Test", false));
+        let wait = |deck: &mut Deck, playing: bool| {
+            let start = Instant::now();
+            loop {
+                let state = deck.snapshot();
+                if deck.cursor == 1
+                    && state.can_seek
+                    && state.position > 0.
+                    && state.playing == playing
+                {
+                    break;
+                }
+                assert!(
+                    start.elapsed() < Duration::from_secs(8),
+                    "state {state:?}, {:?}",
+                    deck.error
+                );
+                thread::sleep(Duration::from_millis(30));
+            }
+        };
+        wait(&mut deck, true);
+        deck.control(Control::Toggle);
+        wait(&mut deck, false);
+        deck.control(Control::Toggle);
+        wait(&mut deck, true);
+        for _ in 0..50 {
+            deck.control(Control::Previous);
+            deck.control(Control::Next);
+        }
+        wait(&mut deck, true);
+        assert!(deck.error.is_none());
+        drop(deck);
+        for file in files {
+            let _ = std::fs::remove_file(file);
+        }
+    }
+
+    #[test]
     #[ignore = "uses a private Windows media session and three silent tracks"]
     fn windows_system_media_keys() -> windows_core::Result<()> {
         use windows::Media::Control::GlobalSystemMediaTransportControlsSessionManager;
         use windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
-        use windows_core::PCWSTR;
+        use windows_core::{HSTRING, PCWSTR};
 
         // Never send keys to the foreground app or to another audio session.
         let id = HSTRING::from(format!("Belyash.MediaKeyTest.P{}", std::process::id()));
@@ -810,9 +791,10 @@ mod tests {
     fn windows_plays_silent_wav_to_completion() {
         let file = silent_wav(1);
         let uri = url::Url::from_file_path(&file).unwrap();
-        let result = Stream::open(uri.as_str(), 0.0, 0., false).map(|stream| {
+        let engine = Engine::spawn().unwrap();
+        let result = engine.open(uri.as_str(), 0.0, 0., false).map(|stream| {
             let start = Instant::now();
-            while stream.event.load(Ordering::Acquire) == 0
+            while !matches!(stream.event.load(Ordering::Acquire), ENDED | FAILED)
                 && start.elapsed() < Duration::from_secs(8)
             {
                 thread::sleep(Duration::from_millis(40));
