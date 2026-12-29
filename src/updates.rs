@@ -1,9 +1,11 @@
 use semver::Version;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::{fs, time::Duration};
 use ureq::tls::{TlsConfig, TlsProvider};
 
+mod daily;
 mod install;
+pub use daily::Check;
 pub use install::{Progress, cleanup, install};
 
 pub const CURRENT: &str = env!("CARGO_PKG_VERSION");
@@ -103,7 +105,7 @@ impl Repository {
         Ok(())
     }
 
-    pub fn check(&self) -> Result<Report, CheckError> {
+    fn latest(&self) -> Result<Release, CheckError> {
         let agent = github(Duration::from_secs(12));
         let url = format!(
             "https://api.github.com/repos/{}/releases/latest",
@@ -127,11 +129,16 @@ impl Repository {
             .limit(2 * 1024 * 1024)
             .read_to_vec()
             .map_err(|_| CheckError::Network)?;
-        self.compare(&bytes, CURRENT)
+        serde_json::from_slice(&bytes).map_err(|_| CheckError::Malformed)
     }
 
+    #[cfg(test)]
     pub(crate) fn compare(&self, bytes: &[u8], current: &str) -> Result<Report, CheckError> {
         let release: Release = serde_json::from_slice(bytes).map_err(|_| CheckError::Malformed)?;
+        self.evaluate(&release, current)
+    }
+
+    fn evaluate(&self, release: &Release, current: &str) -> Result<Report, CheckError> {
         if release.draft || release.prerelease {
             return Ok(Report::Current);
         }
@@ -170,7 +177,7 @@ impl Repository {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 struct Release {
     tag_name: String,
     draft: bool,
@@ -178,7 +185,7 @@ struct Release {
     #[serde(default)]
     assets: Vec<Asset>,
 }
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 struct Asset {
     name: String,
     state: String,
@@ -200,7 +207,7 @@ pub enum Report {
     New(Package),
 }
 
-#[derive(Debug, PartialEq, Clone, Copy)]
+#[derive(Debug, PartialEq, Clone, Copy, Serialize, Deserialize)]
 pub enum CheckError {
     Network,
     Limit,
@@ -251,7 +258,7 @@ mod tests {
     fn public_github_api() {
         let project = Repository::parse("actions/checkout").unwrap();
         assert!(matches!(
-            project.check(),
+            project.latest().and_then(|r| project.evaluate(&r, CURRENT)),
             Ok(Report::Current) | Err(CheckError::NotReady)
         ));
     }

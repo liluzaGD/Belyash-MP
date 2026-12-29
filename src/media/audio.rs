@@ -25,12 +25,15 @@ use windows_core::HSTRING;
 
 pub(super) const ENDED: u8 = 1;
 pub(super) const FAILED: u8 = 2;
-const OPENED: u8 = 3;
+pub(super) const NO_MEDIA: u8 = 3;
+const PRIMARY_START: Duration = Duration::from_secs(7);
+mod compat;
 const TICKS: f64 = 10_000_000.0;
 const TIMEOUT: Duration = Duration::from_secs(20);
 
 pub(super) struct Engine {
     jobs: Sender<Job>,
+    pub compatible: bool,
 }
 
 struct Job {
@@ -72,7 +75,7 @@ pub(super) struct Stream {
 }
 
 impl Engine {
-    pub fn spawn() -> std::io::Result<Self> {
+    pub fn spawn(compatible: bool) -> std::io::Result<Self> {
         // At most one track waits behind an opening or closing player.
         let (jobs, requests) = async_channel::bounded::<Job>(1);
         thread::Builder::new()
@@ -84,13 +87,18 @@ impl Engine {
                     return;
                 }
                 while let Ok(job) = requests.recv_blocking() {
-                    if !job.updates.is_closed() && job.run().is_err() {
-                        job.event.store(FAILED, Ordering::Release);
+                    if !job.updates.is_closed() && job.run(compatible).is_err() {
+                        let _ = job.event.compare_exchange(
+                            0,
+                            FAILED,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        );
                     }
                 }
                 unsafe { RoUninitialize() };
             })?;
-        Ok(Self { jobs })
+        Ok(Self { jobs, compatible })
     }
 
     pub fn open(&self, url: &str, volume: f64, seconds: f64, can_skip: bool) -> Option<Stream> {
@@ -142,11 +150,7 @@ impl Stream {
         }
         let closed = self.updates.is_closed();
         let event = self.event.load(Ordering::Acquire);
-        if closed && event != ENDED {
-            FAILED
-        } else {
-            event
-        }
+        if closed && event == 0 { FAILED } else { event }
     }
 
     pub fn position(&self) -> Option<f64> {
@@ -156,23 +160,47 @@ impl Stream {
             .map(|t| t.position)
     }
 
-    pub fn timed_out(&self) -> bool {
-        self.last_response.elapsed() >= TIMEOUT
+    pub fn timed_out(&self, compatible: bool) -> bool {
+        let limit = if !compatible && self.timeline.is_none() {
+            PRIMARY_START
+        } else {
+            TIMEOUT
+        };
+        self.last_response.elapsed() >= limit
     }
 }
 
+trait Output {
+    fn snapshot(&self) -> windows_core::Result<Timeline>;
+    fn set_playing(&self, play: bool) -> windows_core::Result<()>;
+    fn volume(&self, level: f64) -> windows_core::Result<()>;
+    fn seek(&self, seconds: f64) -> windows_core::Result<()>;
+}
+
 impl Job {
-    fn run(&self) -> windows_core::Result<()> {
-        let output = Output::open(self)?;
+    fn run(&self, compatible: bool) -> windows_core::Result<()> {
+        if compatible {
+            self.drive(compat::MediaEngine::open(self)?)
+        } else {
+            self.drive(Primary::open(self)?)
+        }
+    }
+
+    fn drive(&self, output: impl Output) -> windows_core::Result<()> {
+        // Request playback immediately. Some Windows installations never
+        // signal MediaOpened before Play. Both outputs start at zero volume
+        // until the new selection is ready and its bookmark has been applied.
+        if self.updates.is_closed() {
+            return Ok(());
+        }
+        output.set_playing(true)?;
         let mut started = false;
         let mut seeks = 0;
         let mut seek = None;
+        let mut volume = Some(self.volume);
         let mut next = None;
         loop {
-            // Coalesce slider motion during slow Windows calls. Apply any mute
-            // or seek received while opening before the first sample plays.
             let mut toggle = false;
-            let mut volume = None;
             for command in next.take().into_iter().chain(self.commands.try_iter()) {
                 match command {
                     Command::Toggle => toggle = !toggle,
@@ -183,57 +211,41 @@ impl Job {
                     }
                 }
             }
-            let event = self.event.load(Ordering::Acquire);
-            if self.updates.is_closed() || matches!(event, ENDED | FAILED) {
+            if self.updates.is_closed() || self.event.load(Ordering::Acquire) != 0 {
                 return Ok(());
             }
-            if let Some(level) = volume {
-                output.player.SetVolume(level)?;
-            }
+            let mut state = output.snapshot()?;
             let mut delay = Duration::from_millis(40);
-            if event == OPENED {
-                let session = output.player.PlaybackSession()?;
-                let duration = session.NaturalDuration()?.Duration;
-                let can_seek = duration > 0 && session.CanSeek()?;
-                if can_seek {
-                    let ticks = seek
+            if started || state.playing {
+                if state.can_seek {
+                    let seconds = seek
                         .take()
-                        .map(|fraction| (duration as f64 * fraction) as i64)
-                        .or_else(|| {
-                            (!started && self.seconds > 0.)
-                                .then(|| ((self.seconds * TICKS) as i64).min(duration - 1))
-                        });
-                    if let Some(ticks) = ticks {
-                        session.SetPosition(TimeSpan { Duration: ticks })?;
+                        .map(|fraction| state.duration * fraction)
+                        .or_else(|| (!started && self.seconds > 0.).then_some(self.seconds));
+                    if let Some(seconds) = seconds {
+                        let target = seconds.min((state.duration - 0.001).max(0.));
+                        output.seek(target)?;
+                        state.position = target;
                     }
                 }
-                if self.updates.is_closed() {
-                    return Ok(());
+                if toggle {
+                    output.set_playing(!state.playing)?;
+                    state.playing = !state.playing;
                 }
-                if !started {
-                    output.player.Play()?;
-                    started = true;
-                } else if toggle {
-                    if session.PlaybackState()? == MediaPlaybackState::Playing {
-                        output.player.Pause()?;
-                    } else {
-                        output.player.Play()?;
-                    }
-                }
-                let state = session.PlaybackState()?;
-                if state == MediaPlaybackState::Paused {
+                if !state.playing {
                     delay = Duration::from_millis(200);
                 }
-                let timeline = Timeline {
-                    playing: state == MediaPlaybackState::Playing,
-                    position: session.Position()?.Duration as f64 / TICKS,
-                    duration: duration as f64 / TICKS,
-                    can_seek,
-                    seeks,
-                };
-                if self.updates.force_send(timeline).is_err() {
+                state.seeks = seeks;
+                if self.updates.force_send(state).is_err() {
                     return Ok(());
                 }
+                if let Some(level) = volume.take() {
+                    if self.updates.is_closed() {
+                        return Ok(());
+                    }
+                    output.volume(level)?;
+                }
+                started = true;
             }
             match self.commands.recv_timeout(delay) {
                 Ok(command) => next = Some(command),
@@ -244,18 +256,18 @@ impl Job {
     }
 }
 
-struct Output {
+struct Primary {
     player: MediaPlayer,
 }
 
-impl Output {
+impl Primary {
     fn open(job: &Job) -> windows_core::Result<Self> {
         let uri = Uri::CreateUri(&HSTRING::from(job.url.as_str()))?;
         let source = MediaSource::CreateFromUri(&uri)?;
         let stream = Self {
             player: MediaPlayer::new()?,
         };
-        stream.player.SetVolume(job.volume)?;
+        stream.player.SetVolume(0.)?;
         let ended = job.event.clone();
         stream
             .player
@@ -268,13 +280,6 @@ impl Output {
             .player
             .MediaFailed(&TypedEventHandler::new(move |_, _| {
                 failed.store(FAILED, Ordering::Release);
-                Ok(())
-            }))?;
-        let opened = job.event.clone();
-        stream
-            .player
-            .MediaOpened(&TypedEventHandler::new(move |_, _| {
-                let _ = opened.compare_exchange(0, OPENED, Ordering::AcqRel, Ordering::Acquire);
                 Ok(())
             }))?;
         stream.player.SetAutoPlay(false)?;
@@ -323,7 +328,39 @@ impl Output {
     }
 }
 
-impl Drop for Output {
+impl Output for Primary {
+    fn snapshot(&self) -> windows_core::Result<Timeline> {
+        let session = self.player.PlaybackSession()?;
+        let duration = session.NaturalDuration()?.Duration as f64 / TICKS;
+        Ok(Timeline {
+            playing: session.PlaybackState()? == MediaPlaybackState::Playing,
+            position: session.Position()?.Duration as f64 / TICKS,
+            duration,
+            can_seek: duration > 0. && session.CanSeek()?,
+            seeks: 0,
+        })
+    }
+
+    fn set_playing(&self, play: bool) -> windows_core::Result<()> {
+        if play {
+            self.player.Play()
+        } else {
+            self.player.Pause()
+        }
+    }
+
+    fn volume(&self, level: f64) -> windows_core::Result<()> {
+        self.player.SetVolume(level)
+    }
+
+    fn seek(&self, seconds: f64) -> windows_core::Result<()> {
+        self.player.PlaybackSession()?.SetPosition(TimeSpan {
+            Duration: (seconds * TICKS) as i64,
+        })
+    }
+}
+
+impl Drop for Primary {
     fn drop(&mut self) {
         let _ = self.player.Pause();
         let _ = self.player.Close();
@@ -357,7 +394,10 @@ mod tests {
         // just as when Windows is stuck inside SetSource, Play or Close.
         let (jobs, pending) = async_channel::bounded(1);
         let mut deck = Deck {
-            engine: Some(Engine { jobs }),
+            engine: Some(Engine {
+                jobs,
+                compatible: false,
+            }),
             ..Deck::default()
         };
         assert!(deck.start(&tracks(), 0, "Test", false));
@@ -413,9 +453,67 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "opens generated silent WAV files with the Windows compatibility engine"]
+    fn windows_compatibility_after_blocked_open() {
+        let file = super::super::tests::silent_wav(8);
+        let mut rows = tracks();
+        for row in &mut rows {
+            row.track.duration = 8.;
+            let source = Arc::get_mut(row.source.as_mut().unwrap()).unwrap();
+            source.stream = Some(url::Url::from_file_path(&file).unwrap());
+        }
+        let (mut deck, pending) = stalled();
+        deck.control(Control::Volume(0.));
+        assert!(deck.start(&rows, 1, "Recovery", false));
+        let abandoned = pending.try_recv().unwrap();
+        deck.control(Control::Seek(0.375));
+        deck.stream.as_mut().unwrap().last_response -= PRIMARY_START;
+        assert!(deck.snapshot().playing);
+        assert!(abandoned.updates.is_closed() && pending.is_closed());
+        abandoned.event.store(ENDED, Ordering::Release);
+        let wait_for = |deck: &mut Deck, id: &str, playing: bool, at: f64| {
+            let start = Instant::now();
+            loop {
+                let state = deck.snapshot();
+                assert!(deck.error.is_none(), "{:?}", deck.error);
+                assert!(deck.engine.as_ref().unwrap().compatible);
+                assert_eq!(state.volume, Some(0.));
+                if state.track.unwrap().id.as_deref() == Some(id)
+                    && state.can_seek
+                    && state.playing == playing
+                    && state.position > at
+                {
+                    return;
+                }
+                assert!(
+                    start.elapsed() < Duration::from_secs(8),
+                    "waiting for {id} near {at}, cursor {}, position {}, seek {}, playing {}",
+                    deck.cursor,
+                    state.position,
+                    state.can_seek,
+                    state.playing
+                );
+                thread::sleep(Duration::from_millis(30));
+            }
+        };
+        wait_for(&mut deck, "42_1", true, 3.1);
+        deck.control(Control::Toggle);
+        wait_for(&mut deck, "42_1", false, 3.);
+        deck.control(Control::Seek(0.90));
+        deck.control(Control::Toggle);
+        wait_for(&mut deck, "42_1", true, 7.);
+        wait_for(&mut deck, "42_2", true, 0.1);
+        deck.control(Control::Previous);
+        wait_for(&mut deck, "42_1", true, 0.1);
+        drop(deck);
+        let _ = std::fs::remove_file(file);
+    }
+
+    #[test]
     fn stalled_windows_call_releases_the_queue_for_retry() {
         let (mut deck, pending) = stalled();
         let job = pending.try_recv().unwrap();
+        deck.engine.as_mut().unwrap().compatible = true;
         deck.stream.as_mut().unwrap().last_response -= TIMEOUT;
         let state = deck.snapshot();
         assert!(!state.playing && state.can_toggle && state.can_skip);

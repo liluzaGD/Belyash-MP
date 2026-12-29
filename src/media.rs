@@ -139,7 +139,7 @@ impl Deck {
             return true;
         };
         if self.engine.is_none() {
-            self.engine = Engine::spawn().ok();
+            self.engine = Engine::spawn(false).ok();
         }
         self.stream = self.engine.as_ref().and_then(|engine| {
             engine.open(
@@ -320,7 +320,10 @@ impl Deck {
             // Combine rapid presses so intermediate tracks do not briefly play.
             self.skip_by(skips);
         } else if let Some(stream) = &mut self.stream {
-            match stream.poll() {
+            let compatible = self.engine.as_ref().is_some_and(|e| e.compatible);
+            let event = stream.poll();
+            let timeout = stream.timed_out(compatible);
+            match event {
                 ENDED => {
                     self.stream = None;
                     self.position = 0.;
@@ -328,14 +331,37 @@ impl Deck {
                         self.play(cursor);
                     }
                 }
-                FAILED => self.stream_failed(),
-                _ if stream.timed_out() => {
+                audio::NO_MEDIA => {
+                    self.stream = None;
+                    self.engine = None;
+                    self.error = Some(
+                        "Не удалось запустить Media Foundation. Для Windows N установи Media Feature Pack.",
+                    );
+                }
+                _ if (event == FAILED || timeout) && !compatible && stream.timeline.is_none() => {
+                    // Retry just once, on a fresh MTA independent of the blocked
+                    // MediaPlayer. Keep this worker for subsequent selections.
+                    self.stream = None;
+                    self.engine = Engine::spawn(true).ok();
+                    if self.engine.is_some() {
+                        self.open_current(self.order[self.cursor]);
+                    } else {
+                        self.error = Some("Не удалось запустить резервный аудиоплеер Windows.");
+                    }
+                }
+                FAILED => {
+                    if stream.timeline.is_none() {
+                        self.engine = None;
+                    }
+                    self.stream_failed();
+                }
+                _ if timeout => {
                     // Let the next attempt use a fresh worker even if a Windows
                     // call is still blocked. Abandoned jobs cannot start playback.
                     self.stream = None;
                     self.engine = None;
                     self.error = Some(
-                        "Аудиоплеер Windows не ответил. Нажми «Воспроизвести» или выбери другой трек.",
+                        "Windows не начала воспроизведение. Проверь устройство вывода звука и подключение к сети.",
                     );
                 }
                 _ => {}
@@ -487,7 +513,7 @@ mod tests {
         assert_eq!(deck.queue().tracks.len(), 1);
     }
 
-    fn silent_wav(seconds: u32) -> std::path::PathBuf {
+    pub(super) fn silent_wav(seconds: u32) -> std::path::PathBuf {
         let file = std::env::temp_dir().join(format!("belyash-audio-{}.wav", fastrand::u64(..)));
         // 8 kHz, mono 16-bit silence.
         let len = 16000_u32 * seconds;
@@ -791,7 +817,7 @@ mod tests {
     fn windows_plays_silent_wav_to_completion() {
         let file = silent_wav(1);
         let uri = url::Url::from_file_path(&file).unwrap();
-        let engine = Engine::spawn().unwrap();
+        let engine = Engine::spawn(false).unwrap();
         let result = engine.open(uri.as_str(), 0.0, 0., false).map(|stream| {
             let start = Instant::now();
             while !matches!(stream.event.load(Ordering::Acquire), ENDED | FAILED)

@@ -646,7 +646,6 @@ impl Player {
                             v.child(winter::landscape(snow, compact))
                         }),
                 )
-                .children(self.update_prompt(cx))
                 .child(nav(
                     "settings",
                     "Настройки",
@@ -1133,10 +1132,10 @@ impl Player {
 impl Render for Player {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.access != Access::Active {
-            return self.access_screen(window, cx);
+            return self.with_update_prompt(self.access_screen(window, cx), cx);
         }
         let colors = crate::theme::palette(cx);
-        div()
+        let root = div()
             .size_full()
             .flex()
             .track_focus(&self.focus)
@@ -1362,7 +1361,8 @@ impl Render for Player {
                     ),
             )
             .child(self.transport(cx).ml(px(14.)))
-            .when(self.snow.is_some(), |v| v.child(winter::lights()))
+            .when(self.snow.is_some(), |v| v.child(winter::lights()));
+        self.with_update_prompt(root, cx)
     }
 }
 

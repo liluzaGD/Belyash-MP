@@ -69,6 +69,7 @@ pub(super) struct UpdateView {
     pub editing: bool,
     field_error: Option<&'static str>,
     checking: bool,
+    next_check: Option<Task<()>>,
     result: Option<Result<Report, CheckError>>,
     deferred: Option<String>,
     transfer: Option<Transfer>,
@@ -90,6 +91,7 @@ impl UpdateView {
             editing: false,
             field_error: None,
             checking: false,
+            next_check: None,
             result: None,
             deferred: None,
             transfer: None,
@@ -190,19 +192,14 @@ impl Player {
     pub(super) fn schedule_updates(&mut self, cx: &mut Context<Self>) {
         cx.background_spawn(async { updates::cleanup() }).detach();
         self.check_for_updates(false, cx);
-        let timer = cx.background_executor().clone();
-        cx.spawn(async move |player, cx| {
-            loop {
-                timer.timer(Duration::from_secs(6 * 3600)).await;
-                if player
-                    .update(cx, |p, cx| p.check_for_updates(false, cx))
-                    .is_err()
-                {
-                    break;
-                }
-            }
-        })
-        .detach();
+    }
+
+    fn schedule_next_check(&mut self, delay: Duration, cx: &mut Context<Self>) {
+        let timer = cx.background_executor().timer(delay);
+        self.updates.next_check = Some(cx.spawn(async move |player, cx| {
+            timer.await;
+            let _ = player.update(cx, |p, cx| p.check_for_updates(false, cx));
+        }));
     }
 
     fn check_for_updates(&mut self, manual: bool, cx: &mut Context<Self>) {
@@ -210,6 +207,9 @@ impl Player {
             return;
         };
         if self.updates.checking || self.updates.busy() || self.updates.editing {
+            if !manual {
+                self.schedule_next_check(Duration::from_secs(300), cx);
+            }
             return;
         }
         self.updates.checking = true;
@@ -218,14 +218,24 @@ impl Player {
             self.updates.error = None;
             self.updates.updated = false;
         }
-        let task = cx.background_spawn(async move { repo.check() });
+        let task = cx.background_spawn(async move { repo.check(manual) });
         cx.spawn(async move |entity, cx| {
-            let result = task.await;
+            let updates::Check {
+                result,
+                next,
+                deferred,
+            } = task.await;
             let _ = entity.update(cx, |p, cx| {
+                p.schedule_next_check(next, cx);
                 p.updates.checking = false;
                 // Keep a known upgrade available during transient connectivity failures.
-                if manual || result.is_ok() || p.updates.available().is_none() {
+                if result.is_ok() || p.updates.available().is_none() {
                     p.updates.result = Some(result);
+                    p.updates.deferred = if deferred {
+                        p.updates.available().map(|pkg| pkg.version.clone())
+                    } else {
+                        None
+                    };
                 }
                 cx.notify();
             });
@@ -253,6 +263,10 @@ impl Player {
             UpdateAction::Install => self.start_update(cx),
             UpdateAction::Later => {
                 state.deferred = state.available().map(|p| p.version.clone());
+                if let (Some(repo), Some(version)) = (state.repo.clone(), state.deferred.clone()) {
+                    cx.background_spawn(async move { repo.defer_offer(&version) })
+                        .detach();
+                }
                 state.error = None;
             }
             UpdateAction::Check => self.check_for_updates(true, cx),
@@ -290,10 +304,8 @@ impl Player {
     // found nothing, failed, or the user dismissed a previously offered update.
     pub(super) fn guest_updates(&self, cx: &Context<Self>) -> Option<Div> {
         let state = &self.updates;
-        if (state.busy() || state.available().is_some())
-            && let Some(prompt) = self.update_prompt(cx)
-        {
-            return Some(prompt);
+        if self.show_update_prompt() {
+            return None;
         }
         state.repo.as_ref()?;
         let c = palette(cx);
@@ -350,91 +362,136 @@ impl Player {
         Some(footer)
     }
 
-    pub(super) fn update_prompt(&self, cx: &Context<Self>) -> Option<Div> {
+    fn show_update_prompt(&self) -> bool {
         let state = &self.updates;
-        if self.page == Page::Settings && self.access == Access::Active {
+        self.access != Access::Authorizing
+            && !state.checking
+            && !state.editing
+            && (state.busy()
+                || state.error.is_some()
+                || state
+                    .available()
+                    .is_some_and(|p| state.deferred.as_deref() != Some(p.version.as_str())))
+    }
+
+    pub(super) fn with_update_prompt(&self, root: Div, cx: &Context<Self>) -> Div {
+        let Some(prompt) = self.update_prompt(cx) else {
+            return root;
+        };
+        root.capture_key_down(cx.listener(|p, event: &gpui::KeyDownEvent, w, cx| {
+            if !event.is_held && event.keystroke.key == "escape" && !p.updates.busy() {
+                p.act(Action::Update(UpdateAction::Later), w, cx);
+            }
+            cx.stop_propagation();
+        }))
+        .child(
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .occlude()
+                .bg(rgba(0x00000088))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(prompt),
+        )
+    }
+
+    fn update_prompt(&self, cx: &Context<Self>) -> Option<Div> {
+        if !self.show_update_prompt() {
             return None;
         }
+        let state = &self.updates;
         let c = palette(cx);
-        let panel = div()
+        let mut panel = div()
             .flex()
-            .flex_none()
             .flex_col()
             .items_center()
-            .gap(px(7.))
-            .mb(px(10.))
-            .p(px(9.))
+            .gap(px(14.))
+            .w(px(416.))
+            .max_w_full()
+            .p(px(28.))
             .rounded(px(tokens::R_SM))
-            .bg(rgb(c.tint))
-            .text_size(type_size::META)
+            .bg(rgb(c.panel))
+            .border_1()
+            .border_color(rgb(c.stroke))
+            .text_size(type_size::BODY)
             .text_center()
-            .text_color(rgb(c.mark));
-        let small = |id, label, action, selected| {
-            button(id, label, Action::Update(action), selected, cx)
-                .h(px(32.))
-                .px(px(8.))
-        };
+            .text_color(rgb(c.text))
+            .child(self.app_logo(52.));
+        let title = state.available().map_or_else(
+            || "Обновление плеера".to_owned(),
+            |package| format!("Доступна {SHORT_NAME} v{}", package.version),
+        );
+        panel = panel.child(
+            div()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_size(type_size::SECTION)
+                .child(title),
+        );
         if let Some(t) = &state.transfer {
             return Some(
                 panel
                     .child(t.label())
                     .child(t.bar(cx))
                     .when(t.can_cancel(), |v| {
-                        v.child(small("update-stop", "Отменить", UpdateAction::Stop, false))
+                        v.child(button(
+                            "update-stop",
+                            "Отменить",
+                            Action::Update(UpdateAction::Stop),
+                            false,
+                            cx,
+                        ))
                     }),
             );
         }
-        let Some(package) = state.available() else {
-            return state.error.map(|message| {
-                panel.text_color(rgb(c.danger)).child(message).child(small(
-                    "update-dismiss",
-                    "Понятно",
-                    UpdateAction::Later,
-                    false,
-                ))
-            });
-        };
-        if state.deferred.as_deref() == Some(&package.version) || state.checking {
-            return None;
+        let has_update = state.available().is_some();
+        let explanation = state.error.unwrap_or(
+            "Плеер скачает и проверит обновление, затем перезапустится. Воспроизведение остановится.");
+        let mut actions = div()
+            .flex()
+            .justify_center()
+            .gap(px(10.))
+            .mt(px(6.))
+            .child(button(
+                "update-later",
+                if has_update {
+                    "Позже"
+                } else {
+                    "Понятно"
+                },
+                Action::Update(UpdateAction::Later),
+                false,
+                cx,
+            ));
+        if has_update {
+            actions = actions.child(button(
+                "update-get",
+                if state.error.is_some() {
+                    "Повторить"
+                } else {
+                    "Обновить"
+                },
+                Action::Update(UpdateAction::Install),
+                true,
+                cx,
+            ));
         }
         Some(
             panel
                 .child(
                     div()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(format!("Доступна v{}", package.version)),
-                )
-                .child(
-                    div()
-                        .text_size(type_size::META)
                         .text_color(rgb(if state.error.is_some() {
                             c.danger
                         } else {
-                            c.muted
+                            c.secondary
                         }))
-                        .child(state.error.unwrap_or("Плеер перезапустится")),
+                        .line_height(px(23.))
+                        .child(explanation),
                 )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(4.))
-                        .flex_wrap()
-                        .justify_center()
-                        .child(small(
-                            "update-get",
-                            if state.error.is_some() {
-                                "Повторить"
-                            } else if self.access == Access::Guest {
-                                "Скачать и обновить"
-                            } else {
-                                "Обновить"
-                            },
-                            UpdateAction::Install,
-                            true,
-                        ))
-                        .child(small("update-later", "Позже", UpdateAction::Later, false)),
-                ),
+                .child(actions),
         )
     }
 
@@ -624,6 +681,7 @@ fn guest_update_before_login() {
         cx.spawn(async move |cx| {
             let handle = opening.await.unwrap();
             let mut requested = false;
+            let mut shown = false;
             for _ in 0..180 {
                 timer.timer(Duration::from_millis(100)).await;
                 let done = handle
@@ -642,6 +700,7 @@ fn guest_update_before_login() {
                             return false;
                         }
                         assert!(matches!(p.updates.result, Some(Ok(_))));
+                        assert!(p.updates.next_check.is_some());
                         let release = serde_json::json!({
                             "tag_name":"v1.3", "draft":false, "prerelease":false,
                             "assets":[{"name":"Belyash-MP-Setup.exe","state":"uploaded","size":10,
@@ -650,10 +709,20 @@ fn guest_update_before_login() {
                         p.updates.result =
                             Some(repo.compare(release.to_string().as_bytes(), "1.2.1"));
                         assert!(p.update_prompt(cx).is_some());
+                        if !shown {
+                            shown = true;
+                            cx.notify();
+                            return false; // render a frame with the automatic prompt
+                        }
+                        p.access = Access::Active;
+                        assert!(p.update_prompt(cx).is_some());
+                        p.access = Access::Authorizing;
+                        assert!(p.update_prompt(cx).is_none());
+                        p.access = Access::Guest;
                         p.act(Action::Update(UpdateAction::Later), w, cx);
                         assert!(p.update_prompt(cx).is_none() && p.guest_updates(cx).is_some());
                         p.act(Action::Update(UpdateAction::Install), w, cx);
-                        assert!(p.updates.busy() && p.guest_updates(cx).is_some());
+                        assert!(p.updates.busy() && p.update_prompt(cx).is_some());
                         p.act(Action::Access(AccessAction::Login), w, cx);
                         assert!(
                             p.access == Access::Guest
