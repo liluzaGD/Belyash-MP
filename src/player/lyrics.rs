@@ -1,5 +1,8 @@
 use super::*;
-use crate::lrclib::{Lyrics as Text, Query};
+use crate::{
+    genius,
+    lrclib::{Lyrics as Text, Query},
+};
 
 #[derive(Default)]
 pub(super) struct Lyrics {
@@ -15,10 +18,64 @@ pub(super) struct Lyrics {
 enum State {
     #[default]
     Loading,
-    Ready(Vec<Verse>),
+    Ready {
+        verses: Vec<Verse>,
+        source: Source,
+    },
     Instrumental,
     Missing,
     Failed,
+}
+
+#[derive(Clone, Copy)]
+enum Source {
+    Lrclib,
+    Genius,
+}
+
+impl Source {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Lrclib => "LRCLIB",
+            Self::Genius => "Genius",
+        }
+    }
+}
+
+enum Lookup {
+    Found(Text, Source),
+    Missing,
+    Failed,
+}
+
+// Try the synced LRCLIB catalog first and fall back to Genius plain lyrics.
+fn lookup(query: &Query) -> Lookup {
+    let lrclib = query.load();
+    let lrclib_failed = lrclib.is_err();
+    match lrclib {
+        Ok(Some(text)) => return Lookup::Found(text, Source::Lrclib),
+        Ok(None) => {}
+        Err(error) => {
+            let _ = &error;
+            #[cfg(test)]
+            eprintln!("LRCLIB request failed: {error:#}");
+        }
+    }
+    let genius = genius::Query {
+        title: query.title.clone(),
+        artist: query.artist.clone(),
+    };
+    match genius.load() {
+        Ok(Some(text)) => Lookup::Found(Text::Plain(text), Source::Genius),
+        Ok(None) if lrclib_failed => Lookup::Failed,
+        Ok(None) => Lookup::Missing,
+        Err(error) => {
+            let _ = &error;
+            #[cfg(test)]
+            eprintln!("Genius request failed: {error:#}");
+            Lookup::Failed
+        }
+    }
 }
 
 struct Verse {
@@ -57,30 +114,39 @@ fn verses(text: &str) -> Vec<Verse> {
 }
 
 impl State {
-    fn from_text(text: Text) -> Self {
+    fn from_text(text: Text, source: Source) -> Self {
         match text {
-            Text::Synced(cues) => Self::Ready(
-                cues.into_iter()
+            Text::Synced(cues) => Self::Ready {
+                verses: cues
+                    .into_iter()
                     .map(|cue| Verse {
                         timing: Some((cue.start_ms, cue.end_ms)),
                         heading: false,
                         text: cue.text.into(),
                     })
                     .collect(),
-            ),
-            Text::Plain(text) => Self::Ready(verses(&text)),
+                source,
+            },
+            Text::Plain(text) => Self::Ready {
+                verses: verses(&text),
+                source,
+            },
             Text::Instrumental => Self::Instrumental,
         }
     }
 
     fn synced(&self) -> bool {
-        matches!(self, Self::Ready(lines) if lines.first().is_some_and(|line| line.timing.is_some()))
+        matches!(
+            self,
+            Self::Ready { verses, .. }
+                if verses.first().is_some_and(|line| line.timing.is_some())
+        )
     }
 
     // Always use the media position, even on pause, drag, repeat and backward seeks.
     // In a break, keep the last line in view without highlighting it.
     fn cursor(&self, position: f64) -> Option<(usize, bool)> {
-        let Self::Ready(lines) = self else {
+        let Self::Ready { verses: lines, .. } = self else {
             return None;
         };
         if !self.synced() {
@@ -102,7 +168,7 @@ impl Lyrics {
         if !self.open || !playback.playing || !self.state.synced() {
             return NORMAL;
         }
-        let State::Ready(lines) = &self.state else {
+        let State::Ready { verses: lines, .. } = &self.state else {
             return NORMAL;
         };
         let ms = (playback.position * 1000.).round() as u32;
@@ -158,7 +224,7 @@ impl Player {
             window.focus(&self.focus, cx);
             self.lyrics.open = true;
             self.lyrics.follow();
-            if !matches!(self.lyrics.state, State::Ready(_) | State::Instrumental) {
+            if !matches!(self.lyrics.state, State::Ready { .. } | State::Instrumental) {
                 self.load_lyrics(window, cx);
             }
         }
@@ -188,20 +254,16 @@ impl Player {
             // Debounce quick skips. The network request and LRC parsing stay off the UI thread.
             timer.timer(Duration::from_millis(320)).await;
             let request = query.clone();
-            let result = timer.spawn(async move { request.load() }).await;
-            #[cfg(test)]
-            if let Err(error) = &result {
-                eprintln!("LRCLIB request failed: {error:#}");
-            }
+            let result = timer.spawn(async move { lookup(&request) }).await;
             let _ = entity.update_in(cx, |p, _, cx| {
                 if p.generation == generation
                     && p.lyrics.open
                     && p.lyrics.query.as_ref() == Some(&query)
                 {
                     let state = match result {
-                        Ok(Some(text)) => State::from_text(text),
-                        Ok(None) => State::Missing,
-                        Err(_) => State::Failed,
+                        Lookup::Found(text, source) => State::from_text(text, source),
+                        Lookup::Missing => State::Missing,
+                        Lookup::Failed => State::Failed,
                     };
                     p.lyrics.state = state;
                     cx.notify();
@@ -253,10 +315,14 @@ impl Player {
                     .text_size(type_size::META)
                     .text_color(rgb(colors.mark))
                     .child(Icon::Lyrics.render(17., colors.mark))
-                    .child("LRCLIB"),
+                    .child(match &self.lyrics.state {
+                        State::Ready { source, .. } => source.label(),
+                        State::Instrumental => "LRCLIB",
+                        _ => "LRCLIB / Genius",
+                    }),
             )
             .when(
-                matches!(self.lyrics.state, State::Ready(_)) && !self.lyrics.state.synced(),
+                matches!(self.lyrics.state, State::Ready { .. }) && !self.lyrics.state.synced(),
                 |el| {
                     el.child(
                         div()
@@ -267,7 +333,7 @@ impl Player {
                 },
             );
         let mut body = div().flex().flex_1().min_w(px(0.)).h_full();
-        if let State::Ready(verses) = &self.lyrics.state {
+        if let State::Ready { verses, .. } = &self.lyrics.state {
             let cursor = self.lyrics.state.cursor(self.display_position());
             if let Some((index, _)) = cursor {
                 let scroll = self.lyrics.scroll.clone();
@@ -354,10 +420,10 @@ impl Player {
             );
         } else {
             let message = match self.lyrics.state {
-                State::Loading => "Ищем текст в LRCLIB…",
+                State::Loading => "Ищем текст в LRCLIB и Genius…",
                 State::Instrumental => "Инструментальная композиция",
-                State::Missing => "В LRCLIB пока нет текста для этой песни.",
-                _ => "Не удалось загрузить текст из LRCLIB.",
+                State::Missing => "В LRCLIB и Genius пока нет текста для этой песни.",
+                _ => "Не удалось загрузить текст из LRCLIB и Genius.",
             };
             body = body
                 .flex_col()
@@ -420,23 +486,26 @@ fn verses_preserve_sections_line_breaks_and_blank_lines() {
 #[test]
 fn active_line_tracks_position_boundaries_silence_and_backward_seeks() {
     use crate::lrclib::Cue;
-    let state = State::from_text(Text::Synced(vec![
-        Cue {
-            start_ms: 2200,
-            end_ms: 3150,
-            text: "A".into(),
-        },
-        Cue {
-            start_ms: 3150,
-            end_ms: 5100,
-            text: "B".into(),
-        },
-        Cue {
-            start_ms: 7250,
-            end_ms: u32::MAX,
-            text: "C".into(),
-        },
-    ]));
+    let state = State::from_text(
+        Text::Synced(vec![
+            Cue {
+                start_ms: 2200,
+                end_ms: 3150,
+                text: "A".into(),
+            },
+            Cue {
+                start_ms: 3150,
+                end_ms: 5100,
+                text: "B".into(),
+            },
+            Cue {
+                start_ms: 7250,
+                end_ms: u32::MAX,
+                text: "C".into(),
+            },
+        ]),
+        Source::Lrclib,
+    );
     assert_eq!(state.cursor(0.), Some((0, false)));
     assert_eq!(state.cursor(2.2), Some((0, true)));
     assert_eq!(state.cursor(3.149), Some((0, true)));
@@ -445,7 +514,7 @@ fn active_line_tracks_position_boundaries_silence_and_backward_seeks() {
     assert_eq!(state.cursor(7.25), Some((2, true)));
     assert_eq!(state.cursor(2.2), Some((0, true)));
     assert_eq!(
-        State::from_text(Text::Plain("A\nB".into())).cursor(3.),
+        State::from_text(Text::Plain("A\nB".into()), Source::Genius).cursor(3.),
         None
     );
     assert_eq!(State::Instrumental.cursor(0.), None);
@@ -552,7 +621,7 @@ fn lrclib_live_search() {
                         }
                         match &p.lyrics.state {
                             State::Loading => return false,
-                            State::Ready(parts) => {
+                            State::Ready { verses: parts, .. } => {
                                 if p.lyrics.scroll.bounds().size.height < px(160.)
                                     || p.lyrics.scroll.bounds().size.width < px(250.)
                                 {
@@ -634,7 +703,7 @@ fn lrclib_live_search() {
                             assert!(p.page == Page::Library && !p.lyrics.open);
                             p.act(Action::Show(Page::NowPlaying), w, cx);
                             p.act(Action::ToggleLyrics, w, cx);
-                            assert!(matches!(p.lyrics.state, State::Ready(_)));
+                            assert!(matches!(p.lyrics.state, State::Ready { .. }));
                             assert!(!p.lyrics.detached());
                             // Skip a song before its debounce expires. No stale request
                             // or old scroll position should survive the second switch.
