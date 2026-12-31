@@ -1,5 +1,6 @@
 //! Public Genius search and lyrics fetched over HTTPS. No WebView, VK session,
 //! identifier or stream URL is used here.
+use crate::lyrics_match::{base, first_artist, normalize};
 use anyhow::{Result, bail, ensure};
 use serde::Deserialize;
 use std::{sync::Arc, time::Duration};
@@ -32,33 +33,27 @@ impl Query {
 
     pub fn load(&self) -> Result<Option<String>> {
         let agent = agent();
-        let mut song = best_match(self, self.hits(&agent, self)?);
+        let mut song = best_match(self, self.hits(&agent)?);
         let shorter = self.short();
         if song.is_none()
             && shorter != *self
             && !shorter.artist.is_empty()
             && !shorter.title.is_empty()
         {
-            song = best_match(self, self.hits(&agent, &shorter)?);
+            song = best_match(self, shorter.hits(&agent)?);
         }
         let Some(song) = song else {
             return Ok(None);
         };
         let url = Url::parse(&song.url)?;
-        ensure!(genius_url(url.as_str()), "Unexpected Genius song URL");
-        let page = fetch(&agent, &url, "text/html", MAX_PAGE_BYTES)?;
+        let page = fetch(&agent, url, Resource::Song)?;
         let html = String::from_utf8_lossy(&page);
         let text = limit_text(&extract_lyrics(&html));
         Ok((!text.is_empty()).then_some(text))
     }
 
-    fn hits(&self, agent: &ureq::Agent, query: &Query) -> Result<Vec<Hit>> {
-        let body = fetch(
-            agent,
-            &query.search_url(),
-            "application/json",
-            MAX_JSON_BYTES,
-        )?;
+    fn hits(&self, agent: &ureq::Agent) -> Result<Vec<Hit>> {
+        let body = fetch(agent, self.search_url(), Resource::Search)?;
         let response: SearchResponse = serde_json::from_slice(&body)?;
         Ok(response.response.into_hits())
     }
@@ -147,10 +142,12 @@ impl Hit {
     }
 }
 
-// Genius currently sits behind a Cloudflare check that rejects the native
-// Windows TLS client with 403, while Rustls receives the normal API response.
-#[allow(deprecated)]
+// Use a dedicated TLS provider for Genius only. No global process settings change.
 fn agent() -> ureq::Agent {
+    #[expect(
+        deprecated,
+        reason = "rustls 0.23.49 marks its ring provider as legacy"
+    )]
     let crypto = Arc::new(rustls::crypto::ring::default_provider());
     ureq::Agent::new_with_config(
         ureq::Agent::config_builder()
@@ -169,20 +166,61 @@ fn agent() -> ureq::Agent {
     )
 }
 
-fn genius_url(s: &str) -> bool {
-    Url::parse(s).is_ok_and(|url| {
-        url.scheme() == "https"
-            && url.host_str() == Some("genius.com")
-            && url.port().is_none()
-            && url.username().is_empty()
-            && url.password().is_none()
-    })
+#[derive(Clone, Copy)]
+enum Resource {
+    Search,
+    Song,
 }
 
-fn fetch(agent: &ureq::Agent, url: &Url, accept: &str, max_bytes: u64) -> Result<Vec<u8>> {
-    let mut url = url.clone();
+impl Resource {
+    // A redirect must stay on the same origin and resource type.
+    fn allows(self, url: &Url) -> bool {
+        if url.scheme() != "https"
+            || url.host_str() != Some("genius.com")
+            || url.port().is_some()
+            || !url.username().is_empty()
+            || url.password().is_some()
+        {
+            return false;
+        }
+        let path = url.path().trim_end_matches('/');
+        match self {
+            Self::Search => path == "/api/search/song",
+            Self::Song => path
+                .strip_prefix('/')
+                .and_then(|p| p.strip_suffix("-lyrics"))
+                .is_some_and(|slug| !slug.is_empty() && !slug.contains('/')),
+        }
+    }
+}
+
+// A stale keep-alive connection may close during the next GET. Retry that
+// read once. HTTP errors, timeouts, certificate failures and limits propagate.
+fn retry_disconnect<T>(mut get: impl FnMut() -> Result<T>) -> Result<T> {
+    let result = get();
+    if let Err(error) = &result
+        && let Some(ureq::Error::Io(io)) = error.downcast_ref::<ureq::Error>()
+        && matches!(
+            io.kind(),
+            std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::ConnectionReset
+        )
+    {
+        return get();
+    }
+    result
+}
+
+fn fetch(agent: &ureq::Agent, url: Url, kind: Resource) -> Result<Vec<u8>> {
+    retry_disconnect(|| fetch_once(agent, url.clone(), kind))
+}
+
+fn fetch_once(agent: &ureq::Agent, mut url: Url, kind: Resource) -> Result<Vec<u8>> {
+    let (accept, max_bytes) = match kind {
+        Resource::Search => ("application/json", MAX_JSON_BYTES),
+        Resource::Song => ("text/html", MAX_PAGE_BYTES),
+    };
     for _ in 0..4 {
-        ensure!(genius_url(url.as_str()), "Unexpected Genius URL");
+        ensure!(kind.allows(&url), "Unexpected Genius URL");
         let mut response = agent
             .get(url.as_str())
             .header("User-Agent", USER_AGENT)
@@ -220,44 +258,33 @@ fn limit_text(text: &str) -> String {
         .join("\n")
 }
 
-fn normalize(value: &str) -> String {
-    let mut out = String::new();
-    for c in value.to_lowercase().chars() {
-        match c {
-            '\u{200b}' | '\u{200c}' | '\u{200d}' | '\u{feff}' => {}
-            'ё' => out.push('е'),
-            c if c.is_alphanumeric() => out.push(c),
-            _ if !out.is_empty() && !out.ends_with(' ') => out.push(' '),
-            _ => {}
-        }
-    }
-    out.trim_end().to_owned()
-}
-
-fn base(value: &str) -> &str {
-    let mut s = value.trim();
-    for sep in [
-        " (", " [", " feat.", " ft.", " Feat.", " FT.", " feat ", " prod.",
-    ] {
-        if let Some((head, _)) = s.split_once(sep)
-            && !head.is_empty()
-        {
-            s = head.trim_end();
-        }
-    }
-    s
-}
-
-fn first_artist(value: &str) -> &str {
-    let mut s = base(value);
-    for sep in [",", " & ", " x ", " × ", ";"] {
-        if let Some((head, _)) = s.split_once(sep)
-            && !head.is_empty()
-        {
-            s = head.trim_end();
-        }
-    }
-    s
+// A transliterated title or a featured artist may appear in parentheses.
+// Explicit versions are different songs for matching purposes.
+fn versioned(title: &str) -> bool {
+    let extra = &title.trim()[base(title).len()..];
+    normalize(extra).split_whitespace().any(|word| {
+        matches!(
+            word,
+            "remix"
+                | "ремикс"
+                | "mix"
+                | "микс"
+                | "live"
+                | "лайв"
+                | "acoustic"
+                | "акустика"
+                | "demo"
+                | "демо"
+                | "edit"
+                | "cover"
+                | "кавер"
+                | "instrumental"
+                | "slowed"
+                | "sped"
+                | "версия"
+                | "version"
+        )
+    })
 }
 
 fn best_match(query: &Query, hits: Vec<Hit>) -> Option<Hit> {
@@ -272,12 +299,17 @@ fn best_match(query: &Query, hits: Vec<Hit>) -> Option<Hit> {
     let mut best = None;
     let mut score = 0;
     for hit in hits {
-        if !genius_url(&hit.url) || !hit.url.ends_with("-lyrics") {
+        if !Url::parse(&hit.url).is_ok_and(|url| Resource::Song.allows(&url)) {
             continue;
         }
         let exact_title = normalize(&hit.title) == title;
         let exact_artist = normalize(hit.primary()) == artist || normalize(&hit.artists) == artist;
-        if !exact_title && (song.is_empty() || normalize(base(&hit.title)) != song) {
+        if !exact_title
+            && (song.is_empty()
+                || normalize(base(&hit.title)) != song
+                || versioned(&query.title)
+                || versioned(&hit.title))
+        {
             continue;
         }
         if !exact_artist
@@ -536,7 +568,14 @@ fn decode_entities(input: &str) -> String {
     while let Some(pos) = rest.find('&') {
         out.push_str(&rest[..pos]);
         let tail = &rest[pos + 1..];
-        let Some(end) = tail.find(';').filter(|&end| end > 0 && end <= 12) else {
+        // Bound each scan even if a large page contains many bare ampersands.
+        let Some(end) = tail
+            .as_bytes()
+            .iter()
+            .take(13)
+            .position(|&b| b == b';')
+            .filter(|&end| end > 0)
+        else {
             out.push('&');
             rest = tail;
             continue;
@@ -607,6 +646,25 @@ mod tests {
     fn hits(value: serde_json::Value) -> Vec<Hit> {
         let response: SearchResponse = serde_json::from_value(value).unwrap();
         response.response.into_hits()
+    }
+
+    #[test]
+    fn retries_only_one_interrupted_read() {
+        use std::io::ErrorKind;
+        for (kind, expected) in [
+            (ErrorKind::UnexpectedEof, 2),
+            (ErrorKind::ConnectionReset, 2),
+            (ErrorKind::TimedOut, 1),
+            (ErrorKind::InvalidData, 1),
+        ] {
+            let mut attempts = 0;
+            let result: Result<()> = retry_disconnect(|| {
+                attempts += 1;
+                Err(ureq::Error::Io(kind.into()).into())
+            });
+            assert!(result.is_err());
+            assert_eq!(attempts, expected);
+        }
     }
 
     #[test]
@@ -687,9 +745,30 @@ mod tests {
         let chosen =
             best_match(&q, vec![hit("Mayot", "High (Remix)"), hit("Mayot", "High")]).unwrap();
         assert_eq!(chosen.title, "High");
-        assert!(!genius_url("http://genius.com/"));
-        assert!(!genius_url("https://genius.com@host.invalid/"));
-        assert!(!genius_url("file:///C:/Windows"));
+        assert!(best_match(&q, vec![hit("Mayot", "High (Remix)")]).is_none());
+        let live = Query {
+            title: "High (Live)".into(),
+            ..q
+        };
+        assert!(best_match(&live, vec![hit("Mayot", "High")]).is_none());
+    }
+
+    #[test]
+    fn redirects_stay_on_the_expected_genius_resource() {
+        for raw in [
+            "http://genius.com/Test-lyrics",
+            "https://genius.com@host.invalid/Test-lyrics",
+            "file:///C:/Windows",
+            "https://genius.com:8443/Test-lyrics",
+            "https://genius.com/account?q=Test-lyrics",
+            "https://genius.com/path/Test-lyrics",
+        ] {
+            assert!(!Resource::Song.allows(&Url::parse(raw).unwrap()));
+        }
+        let valid = Url::parse("https://genius.com/Test-lyrics?source=test").unwrap();
+        let search = Url::parse("https://genius.com/api/search/song?q=test").unwrap();
+        assert!(Resource::Song.allows(&valid) && !Resource::Search.allows(&valid));
+        assert!(Resource::Search.allows(&search) && !Resource::Song.allows(&search));
     }
 
     #[test]
@@ -725,18 +804,29 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "queries a real song on Genius"]
+    #[ignore = "checks live Russian metadata search without requesting a song page"]
     fn genius_live_search() {
         let query = Query {
             artist: "Noize MC".into(),
             title: "Вселенная бесконечна?".into(),
+        };
+        let hits = query.hits(&agent()).expect("Genius search failed");
+        assert!(best_match(&query, hits).is_some());
+    }
+
+    #[test]
+    #[ignore = "checks live Genius text extraction using an eighteenth-century hymn"]
+    fn genius_live_text() {
+        let query = Query {
+            artist: "John Newton".into(),
+            title: "Amazing Grace".into(),
         };
         let text = query
             .load()
             .expect("Genius request failed")
             .expect("no match");
         println!("Genius lyrics: {} bytes", text.len());
-        assert!(text.contains("Куплет 1"));
+        assert!(text.lines().count() > 5);
         assert!(text.len() > 200);
         assert!(!text.contains("Contributors"));
         assert!(!text.contains("Read More"));

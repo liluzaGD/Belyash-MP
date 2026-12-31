@@ -1,4 +1,5 @@
 //! Fetch lyrics only on demand. No VK session, identifier or stream URL is used here.
+use crate::lyrics_match::{base, first_artist, normalize};
 use anyhow::{Result, ensure};
 use serde::Deserialize;
 use std::{
@@ -182,46 +183,6 @@ fn request(agent: &ureq::Agent, url: Url) -> Result<Vec<Record>> {
         .read_to_vec()?;
     *next = Some(Instant::now() + Duration::from_millis(300));
     Ok(serde_json::from_slice(&bytes)?)
-}
-
-fn normalize(value: &str) -> String {
-    let mut out = String::new();
-    for c in value.to_lowercase().chars() {
-        match c {
-            '\u{200b}' | '\u{200c}' | '\u{200d}' | '\u{feff}' => {}
-            'ё' => out.push('е'),
-            c if c.is_alphanumeric() => out.push(c),
-            _ if !out.is_empty() && !out.ends_with(' ') => out.push(' '),
-            _ => {}
-        }
-    }
-    out.trim_end().to_owned()
-}
-
-fn base(value: &str) -> &str {
-    let mut s = value.trim();
-    for sep in [
-        " (", " [", " feat.", " ft.", " Feat.", " FT.", " feat ", " prod.",
-    ] {
-        if let Some((head, _)) = s.split_once(sep)
-            && !head.is_empty()
-        {
-            s = head.trim_end();
-        }
-    }
-    s
-}
-
-fn first_artist(value: &str) -> &str {
-    let mut s = base(value);
-    for sep in [",", " & ", " x ", " × ", ";"] {
-        if let Some((head, _)) = s.split_once(sep)
-            && !head.is_empty()
-        {
-            s = head.trim_end();
-        }
-    }
-    s
 }
 
 fn timestamp(s: &str) -> Option<u32> {

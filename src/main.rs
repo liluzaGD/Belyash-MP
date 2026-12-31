@@ -9,6 +9,8 @@ mod genius;
 #[cfg(windows)]
 mod lrclib;
 #[cfg(windows)]
+mod lyrics_match;
+#[cfg(windows)]
 mod media;
 #[cfg(windows)]
 mod playback;

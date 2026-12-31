@@ -18,6 +18,9 @@ pub(super) struct Lyrics {
 enum State {
     #[default]
     Loading,
+    LoadingGenius {
+        lrclib_failed: bool,
+    },
     Ready {
         verses: Vec<Verse>,
         source: Source,
@@ -38,42 +41,6 @@ impl Source {
         match self {
             Self::Lrclib => "LRCLIB",
             Self::Genius => "Genius",
-        }
-    }
-}
-
-enum Lookup {
-    Found(Text, Source),
-    Missing,
-    Failed,
-}
-
-// Try the synced LRCLIB catalog first and fall back to Genius plain lyrics.
-fn lookup(query: &Query) -> Lookup {
-    let lrclib = query.load();
-    let lrclib_failed = lrclib.is_err();
-    match lrclib {
-        Ok(Some(text)) => return Lookup::Found(text, Source::Lrclib),
-        Ok(None) => {}
-        Err(error) => {
-            let _ = &error;
-            #[cfg(test)]
-            eprintln!("LRCLIB request failed: {error:#}");
-        }
-    }
-    let genius = genius::Query {
-        title: query.title.clone(),
-        artist: query.artist.clone(),
-    };
-    match genius.load() {
-        Ok(Some(text)) => Lookup::Found(Text::Plain(text), Source::Genius),
-        Ok(None) if lrclib_failed => Lookup::Failed,
-        Ok(None) => Lookup::Missing,
-        Err(error) => {
-            let _ = &error;
-            #[cfg(test)]
-            eprintln!("Genius request failed: {error:#}");
-            Lookup::Failed
         }
     }
 }
@@ -114,6 +81,26 @@ fn verses(text: &str) -> Vec<Verse> {
 }
 
 impl State {
+    fn after_lrclib(result: anyhow::Result<Option<Text>>) -> Self {
+        match result {
+            Ok(Some(text)) => Self::from_text(text, Source::Lrclib),
+            other => Self::LoadingGenius {
+                lrclib_failed: other.is_err(),
+            },
+        }
+    }
+
+    fn finish_genius(&mut self, result: anyhow::Result<Option<String>>) {
+        let Self::LoadingGenius { lrclib_failed } = self else {
+            return;
+        };
+        *self = match result {
+            Ok(Some(text)) => Self::from_text(Text::Plain(text), Source::Genius),
+            Ok(None) if !*lrclib_failed => Self::Missing,
+            _ => Self::Failed,
+        };
+    }
+
     fn from_text(text: Text, source: Source) -> Self {
         match text {
             Text::Synced(cues) => Self::Ready {
@@ -254,18 +241,33 @@ impl Player {
             // Debounce quick skips. The network request and LRC parsing stay off the UI thread.
             timer.timer(Duration::from_millis(320)).await;
             let request = query.clone();
-            let result = timer.spawn(async move { lookup(&request) }).await;
-            let _ = entity.update_in(cx, |p, _, cx| {
-                if p.generation == generation
+            let primary = timer.spawn(async move { request.load() }).await;
+            let current = |p: &Player| {
+                p.generation == generation
                     && p.lyrics.open
                     && p.lyrics.query.as_ref() == Some(&query)
-                {
-                    let state = match result {
-                        Lookup::Found(text, source) => State::from_text(text, source),
-                        Lookup::Missing => State::Missing,
-                        Lookup::Failed => State::Failed,
-                    };
-                    p.lyrics.state = state;
+            };
+            // Recheck the selection between requests. A closed panel or a
+            // skipped song must not trigger a new request to a second service.
+            let fallback = entity.update_in(cx, |p, _, cx| {
+                if !current(p) {
+                    return false;
+                }
+                p.lyrics.state = State::after_lrclib(primary);
+                cx.notify();
+                matches!(p.lyrics.state, State::LoadingGenius { .. })
+            });
+            if !matches!(fallback, Ok(true)) {
+                return;
+            }
+            let alternate = genius::Query {
+                title: query.title.clone(),
+                artist: query.artist.clone(),
+            };
+            let result = timer.spawn(async move { alternate.load() }).await;
+            let _ = entity.update_in(cx, |p, _, cx| {
+                if current(p) {
+                    p.lyrics.state.finish_genius(result);
                     cx.notify();
                 }
             });
@@ -317,7 +319,8 @@ impl Player {
                     .child(Icon::Lyrics.render(17., colors.mark))
                     .child(match &self.lyrics.state {
                         State::Ready { source, .. } => source.label(),
-                        State::Instrumental => "LRCLIB",
+                        State::Loading | State::Instrumental => "LRCLIB",
+                        State::LoadingGenius { .. } => "Genius",
                         _ => "LRCLIB / Genius",
                     }),
             )
@@ -420,10 +423,11 @@ impl Player {
             );
         } else {
             let message = match self.lyrics.state {
-                State::Loading => "Ищем текст в LRCLIB и Genius…",
+                State::Loading => "Ищем текст в LRCLIB…",
+                State::LoadingGenius { .. } => "Ищем текст в Genius…",
                 State::Instrumental => "Инструментальная композиция",
                 State::Missing => "В LRCLIB и Genius пока нет текста для этой песни.",
-                _ => "Не удалось загрузить текст из LRCLIB и Genius.",
+                _ => "Не удалось загрузить текст. Проверь подключение к интернету.",
             };
             body = body
                 .flex_col()
@@ -481,6 +485,53 @@ fn verses_preserve_sections_line_breaks_and_blank_lines() {
     assert_eq!(v[0].text.as_ref(), "Куплет 1");
     assert_eq!(v[1].text.as_ref(), "Первая строка\nВторая строка");
     assert_eq!(v[4].text.as_ref(), "Финал");
+}
+
+#[test]
+fn primary_text_and_instrumentals_never_request_genius() {
+    let mut plain = State::after_lrclib(Ok(Some(Text::Plain("Пример".into()))));
+    plain.finish_genius(Ok(Some("Запоздалый результат".into())));
+    assert!(
+        matches!(plain, State::Ready { source: Source::Lrclib, verses }
+        if verses[0].text.as_ref() == "Пример")
+    );
+    let synced = State::after_lrclib(Ok(Some(Text::Synced(vec![crate::lrclib::Cue {
+        start_ms: 10,
+        end_ms: 350,
+        text: "Пример".into(),
+    }]))));
+    assert!(synced.synced() && synced.cursor(0.1) == Some((0, true)));
+    assert!(matches!(
+        State::after_lrclib(Ok(Some(Text::Instrumental))),
+        State::Instrumental
+    ));
+}
+
+#[test]
+fn genius_fills_misses_and_failures_as_plain_text_with_sections() {
+    for primary in [Ok(None), Err(anyhow::anyhow!("timeout"))] {
+        let mut state = State::after_lrclib(primary);
+        assert!(matches!(state, State::LoadingGenius { .. }));
+        state.finish_genius(Ok(Some("[Куплет 1]\nПример\n[Припев]\nТест".into())));
+        assert!(!state.synced() && state.cursor(1.).is_none());
+        assert!(
+            matches!(state, State::Ready { source: Source::Genius, verses }
+            if verses.len() == 4 && verses[0].heading && verses[2].heading)
+        );
+    }
+}
+
+#[test]
+fn missing_requires_two_successful_lookups_without_matches() {
+    let mut state = State::after_lrclib(Ok(None));
+    state.finish_genius(Ok(None));
+    assert!(matches!(state, State::Missing));
+    let mut state = State::after_lrclib(Err(anyhow::anyhow!("offline")));
+    state.finish_genius(Ok(None));
+    assert!(matches!(state, State::Failed));
+    let mut state = State::after_lrclib(Ok(None));
+    state.finish_genius(Err(anyhow::anyhow!("offline")));
+    assert!(matches!(state, State::Failed));
 }
 
 #[test]
@@ -620,7 +671,7 @@ fn lrclib_live_search() {
                             return true;
                         }
                         match &p.lyrics.state {
-                            State::Loading => return false,
+                            State::Loading | State::LoadingGenius { .. } => return false,
                             State::Ready { verses: parts, .. } => {
                                 if p.lyrics.scroll.bounds().size.height < px(160.)
                                     || p.lyrics.scroll.bounds().size.width < px(250.)

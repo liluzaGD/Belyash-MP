@@ -292,6 +292,23 @@ mod tests {
     }
 
     #[test]
+    fn short_v14_tag_upgrades_v132_without_reoffering_to_v140() {
+        let mut reply = release();
+        reply["tag_name"] = "v1.4".into();
+        let bytes = serde_json::to_vec(&reply).unwrap();
+        let Ok(Report::New(package)) = repo().compare(&bytes, "1.3.2") else {
+            panic!()
+        };
+        assert_eq!(package.version, "1.4");
+        assert!(
+            package
+                .url
+                .ends_with("/releases/download/v1.4/Belyash-MP-Setup.exe")
+        );
+        assert_eq!(repo().compare(&bytes, "1.4.0"), Ok(Report::Current));
+    }
+
+    #[test]
     fn stable_update_uses_only_the_configured_github_download() {
         let mut reply = release();
         for (tag, version) in [("v1.3", "1.3"), ("v1.3.0", "1.3"), ("1.3.1", "1.3.1")] {
