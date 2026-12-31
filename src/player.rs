@@ -120,6 +120,7 @@ enum Action {
     Browse(library::Section),
     ToggleQueue,
     ToggleLyrics,
+    LyricsSource(Option<lyrics::Source>),
     RetryLyrics,
     FollowLyrics,
     Library(LibraryAction),
@@ -309,7 +310,10 @@ impl Player {
                 != snapshot.track.as_ref().map(|t| (&t.title, &t.artist));
         self.playback = snapshot;
         if changed_song {
-            self.load_lyrics(window, cx);
+            self.lyrics.reset_track();
+            if self.lyrics.open {
+                self.load_lyrics(window, cx);
+            }
         }
         if changed_track {
             if matches!(self.slider_drag, Some(SliderDrag::Seek(..))) {
@@ -440,6 +444,7 @@ impl Player {
                 window.focus(&self.search.input.read(cx).focus.clone(), cx);
             }
             Action::ToggleLyrics => self.toggle_lyrics(window, cx),
+            Action::LyricsSource(source) => self.select_lyrics_source(source, window, cx),
             Action::RetryLyrics => self.load_lyrics(window, cx),
             Action::FollowLyrics => self.lyrics.follow(),
             Action::ToggleQueue => self.toggle_queue(window, cx),
