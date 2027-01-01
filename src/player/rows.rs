@@ -366,6 +366,7 @@ impl Player {
     }
 
     pub(super) fn sync_rows(&mut self, id: &str, library_id: Option<&str>, save: SaveState) {
+        let mut saved = None;
         let queue = self
             .native
             .iter_mut()
@@ -385,7 +386,16 @@ impl Player {
                 if row.track.id == id && library_id.is_some() {
                     row.library_id = library_id.map(str::to_owned);
                 }
+                if row.track.explicit && row.track.id == id && save == SaveState::Saved {
+                    saved = Some(row.clone());
+                }
             }
+        }
+        if let Some(native) = &mut self.native {
+            native
+                .deck
+                .versions
+                .sync_saved(id, library_id, saved.as_ref());
         }
     }
 }

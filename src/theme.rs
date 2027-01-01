@@ -41,6 +41,7 @@ pub struct Settings {
     pub light: bool,
     pub accent: u32,
     pub winter: bool,
+    pub prefer_explicit: bool,
     pub shuffle: bool,
     pub repeat: Repeat,
     // Keep the last audible level when the user mutes the player.
@@ -54,6 +55,7 @@ impl Default for Settings {
             light: false,
             accent: SWATCHES[0].0,
             winter: true,
+            prefer_explicit: true,
             shuffle: false,
             repeat: Repeat::None,
             volume_percent: 75,
@@ -332,6 +334,7 @@ mod tests {
     fn existing_settings_keep_colors_and_enable_the_winter_calendar() {
         let prefs: Settings = serde_json::from_str(r#"{"light":true,"accent":123456}"#).unwrap();
         assert!(prefs.light && prefs.winter && !prefs.shuffle);
+        assert!(prefs.prefer_explicit);
         assert_eq!(prefs.accent, 123456);
         assert_eq!(prefs.repeat, Repeat::None);
         assert_eq!(prefs.volume_level(), 0.75);
@@ -384,6 +387,7 @@ mod tests {
             light: true,
             accent: 0x165ca1,
             winter: false,
+            prefer_explicit: false,
             shuffle: true,
             repeat: Repeat::Audio,
             volume_percent: 37,

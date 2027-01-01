@@ -151,6 +151,7 @@ pub(super) fn button_face(
         .whitespace_nowrap()
         .cursor_pointer();
     let leading = match action {
+        Action::Catalog(CatalogAction::ChooseAudio) => Some((Icon::Music, colors.on_tonal)),
         Action::Catalog(CatalogAction::Play) | Action::PlaySearch => {
             Some((Icon::Play, colors.on_action))
         }

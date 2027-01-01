@@ -7,6 +7,8 @@ use gpui::{
 };
 use std::time::Instant;
 
+mod scrollbar;
+
 // Critically damped: no overshoot when the pointer rapidly crosses a list.
 pub(super) const HOVER: SpringConfig = SpringConfig::new(1296., 72., 1.);
 type Control = Stateful<Div>;
@@ -168,6 +170,7 @@ struct ScrollState {
     motion: Cell<Option<Glide>>,
     scheduled: Cell<bool>,
     manual: Cell<bool>,
+    drag: Cell<Option<(gpui::HitboxId, Pixels)>>,
 }
 
 pub(super) type ListScroll = Scroll<UniformListScrollHandle>;
@@ -326,21 +329,33 @@ fn bind<E: Styled + InteractiveElement>(
     element
         .overflow_hidden()
         .on_scroll(move |event, window, cx| {
-            let delta = event.delta.pixel_delta(px(22.)).y;
-            if delta == px(0.) || handle.max_offset().y <= px(0.) {
-                return;
-            }
-            state.manual.set(true);
-            // Touchpads already include precise motion and inertia from Windows.
-            advance(
-                &handle,
-                &state,
-                delta,
-                event.delta.precise() || cx.reduce_motion(),
-                window,
-            );
-            cx.stop_propagation();
+            wheel(&handle, &state, event, window, cx);
         })
+}
+
+fn wheel(
+    handle: &ScrollHandle,
+    state: &Rc<ScrollState>,
+    event: &gpui::ScrollEvent,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let delta = event.delta.pixel_delta(px(22.)).y;
+    if delta == px(0.) || handle.max_offset().y <= px(0.) {
+        return;
+    }
+    if state.drag.get().is_none() {
+        state.manual.set(true);
+        // Touchpads already include precise motion and inertia from Windows.
+        advance(
+            handle,
+            state,
+            delta,
+            event.delta.precise() || cx.reduce_motion(),
+            window,
+        );
+    }
+    cx.stop_propagation();
 }
 
 pub(super) trait SmoothScroll: Sized {

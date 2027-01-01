@@ -3,6 +3,8 @@ use super::*;
 use crate::playback::{SearchResponse, SearchState, SearchTrack};
 use crate::search_input::SearchInput;
 use gpui::Entity;
+
+mod upload;
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(super) enum Section {
     Mine,
@@ -75,10 +77,14 @@ pub(super) enum CatalogAction {
     Back,
     Save,
     Play,
+    ChooseAudio,
+    SendAudio,
+    CancelAudio,
 }
 
 pub(super) struct Catalog {
     pub(super) section: Section,
+    pub(super) upload: upload::Upload,
     state: SearchState,
     pub(super) serial: u32,
     pub(super) album: SearchTrack,
@@ -90,6 +96,7 @@ pub(super) struct Catalog {
     description: Entity<SearchInput>,
     selected: Vec<String>,
     saving: bool,
+    partial: bool,
     notice: Option<&'static str>,
     dirty: bool,
 }
@@ -110,6 +117,7 @@ impl Catalog {
         }
         Self {
             section: Section::Mine,
+            upload: upload::Upload::new(cx),
             state: SearchState::Idle,
             serial: 0,
             album: SearchTrack::default(),
@@ -121,13 +129,17 @@ impl Catalog {
             description,
             selected: Vec::new(),
             saving: false,
+            partial: false,
             notice: None,
             dirty: false,
         }
     }
 
     pub(super) fn focus_filter(&self, window: &mut Window, cx: &mut App) -> bool {
-        if self.saving || self.state != SearchState::Ready {
+        if self.saving
+            || self.state != SearchState::Ready
+            || (self.section == Section::Mine && self.upload.visible())
+        {
             return false;
         }
         window.focus(&self.filter.read(cx).focus.clone(), cx);
@@ -333,10 +345,12 @@ impl Player {
             }
             Some(data) if !saving => {
                 c.state = data.state;
+                c.partial = data.partial;
                 c.tracks = data.tracks;
                 if c.section == Section::Mine
                     && let Some(native) = &mut self.native
                 {
+                    native.deck.versions.set_library(&c.tracks);
                     native.deck.refresh_rows(&c.tracks);
                 }
                 if let Some(album) = data.album {
@@ -381,6 +395,9 @@ impl Player {
         }
         let section = self.catalog.section;
         match action {
+            ChooseAudio => self.choose_audio(window, cx),
+            SendAudio => self.send_audio(window, cx),
+            CancelAudio => self.cancel_audio(window, cx),
             Show(next) => {
                 self.catalog.filter.update(cx, |f, cx| {
                     f.set_placeholder(if next == Artists {
@@ -410,6 +427,10 @@ impl Player {
                 window.focus(&self.catalog.filter.read(cx).focus.clone(), cx);
             }
             Back => {
+                if section == Mine && self.catalog.upload.visible() {
+                    self.cancel_audio(window, cx);
+                    return;
+                }
                 let back = if !self.catalog.filter.read(cx).text.is_empty() {
                     Clear
                 } else if section == Add {
@@ -508,9 +529,7 @@ impl Player {
                 Section::General => "Для вас",
                 _ => "Мои треки",
             };
-            native
-                .deck
-                .start(&c.tracks, index, title, c.notice.is_some());
+            native.deck.start(&c.tracks, index, title, c.partial);
         }
         cx.notify();
     }
@@ -599,6 +618,9 @@ impl Player {
                 .items_center()
                 .justify_center()
                 .child("Сохраняем плейлист в VK…");
+        }
+        if section == Mine && c.upload.visible() {
+            return body.child(c.upload.panel(window, cx));
         }
         if section.picking() {
             let creating = section == Create;
@@ -827,6 +849,7 @@ impl Player {
             .min_h(px(0.))
             .w_full(),
         )
+        .child(c.scroll.bar())
     }
 }
 

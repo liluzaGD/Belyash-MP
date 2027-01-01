@@ -17,6 +17,7 @@ pub(super) enum Logout {
 pub(super) enum Preference {
     Light(bool),
     Winter(bool),
+    PreferExplicit(bool),
     Accent(u32),
     Custom,
     AskLogout,
@@ -64,6 +65,12 @@ impl Player {
         }
         match change {
             Preference::Light(light) => self.preferences.light = light,
+            Preference::PreferExplicit(enabled) => {
+                self.preferences.prefer_explicit = enabled;
+                if let Some(native) = &mut self.native {
+                    native.deck.versions.enabled = enabled;
+                }
+            }
             Preference::Winter(enabled) => {
                 self.preferences.winter = enabled;
                 self.refresh_winter(window, cx);
@@ -120,6 +127,7 @@ impl Player {
         }
         // Stop native playback immediately, then clear the private WebView2
         // profile that stores the official VK login cookies.
+        self.cancel_audio(window, cx);
         self.finish_drag();
         self.generation += 1;
         self.native = None;
@@ -217,53 +225,48 @@ impl Player {
             .gap(px(8.))
             .child(toggle("dark", "Тёмная", false))
             .child(toggle("light", "Светлая", true));
-        let winter = div()
-            .id("winter-event")
-            .animated()
-            .smooth_hover(|s| s.text_color(rgb(c.text)))
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(10.))
-            .cursor_pointer()
-            .text_size(type_size::META)
-            .text_color(rgb(c.muted))
-            .child(if prefs.winter {
-                "Авто"
-            } else {
-                "Выкл."
-            })
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .w(px(48.))
-                    .h(px(26.))
-                    .p(px(3.))
-                    .rounded_full()
-                    .with_spring(
-                        "winter-switch",
-                        gpui::SpringAnimation::new(motion::HOVER).to(f32::from(prefs.winter)),
-                        move |switch, t| {
-                            switch
-                                .bg(rgb(c.elevated).blend(rgb(c.progress).opacity(t)))
-                                .child(
-                                    div()
-                                        .rounded_full()
-                                        .size(px(20.))
-                                        .ml(px(22. * t))
-                                        .bg(rgb(c.text).blend(rgb(tokens::FG_PRIMARY).opacity(t))),
-                                )
-                        },
-                    ),
-            )
-            .on_click(cx.listener(move |player, _, window, cx| {
-                player.act(
-                    Action::Preference(Preference::Winter(!prefs.winter)),
-                    window,
-                    cx,
-                );
-            }));
+        let switch = |id: &'static str, enabled: bool, on: &'static str, change: Preference| {
+            div()
+                .id(id)
+                .animated()
+                .smooth_hover(|s| s.text_color(rgb(c.text)))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(10.))
+                .cursor_pointer()
+                .text_size(type_size::META)
+                .text_color(rgb(c.muted))
+                .child(if enabled { on } else { "Выкл." })
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .w(px(48.))
+                        .h(px(26.))
+                        .p(px(3.))
+                        .rounded_full()
+                        .with_spring(
+                            "slider",
+                            gpui::SpringAnimation::new(motion::HOVER).to(f32::from(enabled)),
+                            move |switch, t| {
+                                switch
+                                    .bg(rgb(c.elevated).blend(rgb(c.progress).opacity(t)))
+                                    .child(
+                                        div()
+                                            .rounded_full()
+                                            .size(px(20.))
+                                            .ml(px(22. * t))
+                                            .bg(rgb(c.text)
+                                                .blend(rgb(tokens::FG_PRIMARY).opacity(t))),
+                                    )
+                            },
+                        ),
+                )
+                .on_click(cx.listener(move |player, _, window, cx| {
+                    player.act(Action::Preference(change), window, cx);
+                }))
+        };
         let swatches = div()
             .flex()
             .gap(px(if window.viewport_size().width < px(960.) {
@@ -380,79 +383,95 @@ impl Player {
                     cx,
                 )),
         };
-        div().flex().flex_1().min_h(px(0.)).px(px(26.)).child(
-            div()
-                .id("settings-scroll")
-                .flex()
-                .flex_col()
-                .flex_1()
-                .smooth_scroll(&self.settings_scroll)
-                .pb(px(20.))
-                .gap(px(15.))
-                .child(
-                    card()
-                        .child(
-                            row()
-                                .child(label("Тема", "Оформление плеера".into()))
-                                .child(themes),
-                        )
-                        .child(divider())
-                        .child(
-                            row()
-                                .child(label(
-                                    "Цвет акцента",
-                                    format!("#{:06X}", prefs.accent).into(),
-                                ))
-                                .child(swatches),
-                        )
-                        .child(divider())
-                        .child(
-                            row()
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(3.))
-                                        .child(
-                                            div()
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_size(type_size::BODY)
-                                                .child("Свой цвет"),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(type_size::META)
-                                                .text_color(rgb(if self.settings.invalid_color {
-                                                    c.danger
-                                                } else {
-                                                    c.muted
-                                                }))
-                                                .child(if self.settings.invalid_color {
-                                                    "Нужны 6 знаков от 0 до 9 или A–F"
-                                                } else {
-                                                    "HEX-код, например #0F98D9"
-                                                }),
-                                        ),
-                                )
-                                .child(field),
-                        )
-                        .child(divider())
-                        .child(
-                            row()
-                                .child(label(
-                                    "Зимнее оформление",
-                                    "С 15 декабря по 15 января включительно".into(),
-                                ))
-                                .child(winter),
-                        ),
-                )
-                .child(card().child(self.update_settings(window, cx)))
-                .child(card().child(account))
-                .when(self.settings.save_failed, |el| {
-                    el.child(div().text_color(rgb(c.danger)).child(
+        div()
+            .flex()
+            .flex_1()
+            .min_h(px(0.))
+            .px(px(26.))
+            .child(
+                div()
+                    .id("settings-scroll")
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .smooth_scroll(&self.settings_scroll)
+                    .pb(px(20.))
+                    .gap(px(15.))
+                    .child(
+                        card()
+                            .child(
+                                row()
+                                    .child(label("Тема", "Оформление плеера".into()))
+                                    .child(themes),
+                            )
+                            .child(divider())
+                            .child(
+                                row()
+                                    .child(label(
+                                        "Цвет акцента",
+                                        format!("#{:06X}", prefs.accent).into(),
+                                    ))
+                                    .child(swatches),
+                            )
+                            .child(divider())
+                            .child(
+                                row()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(3.))
+                                            .child(
+                                                div()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_size(type_size::BODY)
+                                                    .child("Свой цвет"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(type_size::META)
+                                                    .text_color(rgb(
+                                                        if self.settings.invalid_color {
+                                                            c.danger
+                                                        } else {
+                                                            c.muted
+                                                        },
+                                                    ))
+                                                    .child(if self.settings.invalid_color {
+                                                        "Нужны 6 знаков от 0 до 9 или A–F"
+                                                    } else {
+                                                        "HEX-код, например #0F98D9"
+                                                    }),
+                                            ),
+                                    )
+                                    .child(field),
+                            )
+                            .child(divider())
+                            .child(
+                                row()
+                                    .child(label(
+                                        "Зимнее оформление",
+                                        "С 15 декабря по 15 января включительно".into(),
+                                    ))
+                                    .child(switch("winter-event", prefs.winter, "Авто", Preference::Winter(!prefs.winter))),
+                            ),
+                    )
+                    .child(card().child(
+                        row()
+                            .child(label(
+                                "Предпочитать версии без цензуры",
+                                "Для новой очереди выбираем треки с меткой E из списка или «Моих треков».".into(),
+                            ).flex_1().min_w(px(0.)))
+                            .child(switch("prefer-explicit", prefs.prefer_explicit, "Вкл.", Preference::PreferExplicit(!prefs.prefer_explicit))),
+                    ))
+                    .child(card().child(self.update_settings(window, cx)))
+                    .child(card().child(account))
+                    .when(self.settings.save_failed, |el| {
+                        el.child(div().text_color(rgb(c.danger)).child(
                         "Не удалось сохранить настройки. Изменения действуют до закрытия плеера.",
                     ))
-                }),
-        )
+                    }),
+            )
+            .child(self.settings_scroll.bar())
     }
 }

@@ -962,6 +962,7 @@ impl Player {
             .min_h(px(0.))
             .w_full(),
         )
+        .child(search.scroll.bar())
     }
 
     fn search_row(&mut self, index: usize, cx: &mut Context<Self>) -> Option<Animated> {
@@ -1137,6 +1138,7 @@ pub(super) fn track_line(
                         .text_color(rgb(if current { colors.mark } else { colors.text }))
                         .font_weight(FontWeight::SEMIBOLD),
                     &t.title,
+                    t.explicit,
                     id,
                     cx,
                 ))

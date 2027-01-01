@@ -558,107 +558,112 @@ impl Player {
                 ))
                 .on_click(cx.listener(move |p, _, w, cx| p.act(action, w, cx)))
         };
-        div().flex_none().w(px(width)).h_full().child(
-            div()
-                .id("navigation")
-                .flex()
-                .flex_col()
-                .size_full()
-                .smooth_scroll(&self.nav_scroll)
-                .px(px(12.))
-                .pb(px(4.))
-                .gap(px(if compact { 3. } else { 6. }))
-                .child(
-                    div()
-                        .flex()
-                        .flex_none()
-                        .items_center()
-                        .justify_center()
-                        .gap(px(10.))
-                        .h(px(if compact { 58. } else { 82. }))
-                        .child(self.app_logo(if width < 200. { 32. } else { 40. }))
-                        .child(
-                            div()
-                                .text_size(if width < 200. {
-                                    type_size::LEAD
-                                } else {
-                                    type_size::SECTION
-                                })
-                                .font_weight(FontWeight::BOLD)
-                                .whitespace_nowrap()
-                                .child(SHORT_NAME),
-                        ),
-                )
-                .child(nav(
-                    "library",
-                    "Медиатека",
-                    Icon::Library,
-                    if discovery {
-                        Action::Browse(Mine)
-                    } else {
-                        Action::Show(Page::Library)
-                    },
-                    library && !discovery,
-                ))
-                .child(
-                    nav(
-                        "search",
-                        "Поиск",
-                        Icon::Search,
-                        Action::Show(Page::Search),
-                        self.page == Page::Search && !library,
+        div()
+            .flex_none()
+            .w(px(width))
+            .h_full()
+            .child(
+                div()
+                    .id("navigation")
+                    .flex()
+                    .flex_col()
+                    .size_full()
+                    .smooth_scroll(&self.nav_scroll)
+                    .px(px(12.))
+                    .pb(px(4.))
+                    .gap(px(if compact { 3. } else { 6. }))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .justify_center()
+                            .gap(px(10.))
+                            .h(px(if compact { 58. } else { 82. }))
+                            .child(self.app_logo(if width < 200. { 32. } else { 40. }))
+                            .child(
+                                div()
+                                    .text_size(if width < 200. {
+                                        type_size::LEAD
+                                    } else {
+                                        type_size::SECTION
+                                    })
+                                    .font_weight(FontWeight::BOLD)
+                                    .whitespace_nowrap()
+                                    .child(SHORT_NAME),
+                            ),
                     )
-                    .tooltip(|_, cx| {
-                        cx.new(|_| transport::ControlHint("Поиск  ·  Ctrl+K"))
-                            .into()
-                    }),
-                )
-                .child(nav(
-                    "now",
-                    "Сейчас играет",
-                    Icon::Waveform,
-                    Action::Show(Page::NowPlaying),
-                    self.page == Page::NowPlaying,
-                ))
-                .child(
-                    div()
-                        .flex_none()
-                        .mx(px(16.))
-                        .my(px(if compact { 4. } else { 10. }))
-                        .h(px(1.))
-                        .bg(rgb(c.elevated)),
-                )
-                .child(nav(
-                    "general",
-                    "Для вас",
-                    Icon::ForYou,
-                    Action::Browse(General),
-                    library && section == General,
-                ))
-                .child(nav(
-                    "explore",
-                    "Обзор",
-                    Icon::Discover,
-                    Action::Browse(Explore),
-                    library && section == Explore,
-                ))
-                .child(
-                    div()
-                        .relative()
-                        .flex_1()
-                        .min_h(px(0.))
-                        .when_some(self.snow.as_ref(), |v, snow| {
-                            v.child(winter::landscape(snow, compact))
+                    .child(nav(
+                        "library",
+                        "Медиатека",
+                        Icon::Library,
+                        if discovery {
+                            Action::Browse(Mine)
+                        } else {
+                            Action::Show(Page::Library)
+                        },
+                        library && !discovery,
+                    ))
+                    .child(
+                        nav(
+                            "search",
+                            "Поиск",
+                            Icon::Search,
+                            Action::Show(Page::Search),
+                            self.page == Page::Search && !library,
+                        )
+                        .tooltip(|_, cx| {
+                            cx.new(|_| transport::ControlHint("Поиск  ·  Ctrl+K"))
+                                .into()
                         }),
-                )
-                .child(nav(
-                    "settings",
-                    "Настройки",
-                    Icon::Settings,
-                    Action::Show(Page::Settings),
-                    self.page == Page::Settings,
-                )),
-        )
+                    )
+                    .child(nav(
+                        "now",
+                        "Сейчас играет",
+                        Icon::Waveform,
+                        Action::Show(Page::NowPlaying),
+                        self.page == Page::NowPlaying,
+                    ))
+                    .child(
+                        div()
+                            .flex_none()
+                            .mx(px(16.))
+                            .my(px(if compact { 4. } else { 10. }))
+                            .h(px(1.))
+                            .bg(rgb(c.elevated)),
+                    )
+                    .child(nav(
+                        "general",
+                        "Для вас",
+                        Icon::ForYou,
+                        Action::Browse(General),
+                        library && section == General,
+                    ))
+                    .child(nav(
+                        "explore",
+                        "Обзор",
+                        Icon::Discover,
+                        Action::Browse(Explore),
+                        library && section == Explore,
+                    ))
+                    .child(
+                        div()
+                            .relative()
+                            .flex_1()
+                            .min_h(px(0.))
+                            .when_some(self.snow.as_ref(), |v, snow| {
+                                v.child(winter::landscape(snow, compact))
+                            }),
+                    )
+                    .child(nav(
+                        "settings",
+                        "Настройки",
+                        Icon::Settings,
+                        Action::Show(Page::Settings),
+                        self.page == Page::Settings,
+                    )),
+            )
+            .child(self.nav_scroll.inset_bar())
     }
 
     fn header(&self, cx: &Context<Self>) -> Div {
@@ -675,6 +680,7 @@ impl Player {
             Page::Search => "Поиск",
             Page::Library if section == General => "Для вас",
             Page::Library if section == Explore => "Обзор",
+            Page::Library if section == Mine && self.catalog.upload.visible() => "Загрузка трека",
             Page::Library => "Медиатека",
             Page::Settings => "Настройки",
         };
@@ -716,6 +722,24 @@ impl Player {
             return row.children(self.search_pages(cx));
         }
         if self.page == Page::Library && !section.picking() {
+            if section == Mine {
+                if self.catalog.upload.visible() {
+                    return row;
+                }
+                row = row.child(
+                    button(
+                        "upload-track",
+                        "Загрузить",
+                        Action::Catalog(CatalogAction::ChooseAudio),
+                        false,
+                        cx,
+                    )
+                    .tooltip(|_, cx| {
+                        cx.new(|_| transport::ControlHint("Загрузить свой MP3 в VK"))
+                            .into()
+                    }),
+                );
+            }
             if matches!(section, Mine | Lists) {
                 row = row.child(button(
                     "new-list",
@@ -841,6 +865,7 @@ impl Player {
                                 .text_ellipsis()
                                 .line_clamp(3),
                             track.map_or("Что послушаем?", |t| &t.title),
+                            track.is_some_and(|t| t.explicit),
                             id,
                             cx,
                         ))
@@ -1098,6 +1123,7 @@ impl Player {
                                                             .text_ellipsis()
                                                             .font_weight(FontWeight::SEMIBOLD),
                                                         &track.title,
+                                                        track.explicit,
                                                         Some(&track.id),
                                                         cx,
                                                     ))
@@ -1130,6 +1156,7 @@ impl Player {
                     .min_h(px(0.))
                     .w_full(),
                 )
+                .child(self.queue_scroll.bar())
             })
     }
 }

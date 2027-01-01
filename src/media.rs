@@ -14,6 +14,7 @@ pub struct Deck {
     waiting: bool,
     refresh_needed: bool,
     rows: Vec<SearchTrack>,
+    pub versions: crate::versions::Versions,
     order: Vec<usize>,
     cursor: usize,
     title: String,
@@ -34,6 +35,7 @@ impl Default for Deck {
             waiting: false,
             refresh_needed: false,
             rows: vec![],
+            versions: Default::default(),
             order: vec![],
             cursor: 0,
             title: String::new(),
@@ -74,25 +76,15 @@ impl Deck {
         title: &str,
         partial: bool,
     ) -> bool {
-        let playable = |row: &SearchTrack| row.source.as_ref().is_some_and(|s| s.stream.is_some());
-        if !rows.get(index).is_some_and(playable) {
+        let Some(queue) = self.versions.prepare(rows, index) else {
             self.error = Some("VK не предоставил доступный поток для этого трека.");
             return false;
-        }
-        let cursor = rows[..index].iter().filter(|row| playable(row)).count();
-        self.rows = rows
-            .iter()
-            .filter(|row| playable(row))
-            .cloned()
-            .map(|mut row| {
-                row.image = None;
-                row
-            })
-            .collect();
+        };
+        self.rows = queue.rows;
         self.order = (0..self.rows.len()).collect();
-        self.cursor = cursor;
+        self.cursor = queue.cursor;
         self.title = title.into();
-        self.partial = partial || self.rows.len() < rows.len();
+        self.partial = partial || queue.partial;
         if self.shuffled {
             self.reorder();
         }
@@ -384,6 +376,7 @@ impl Deck {
                 id: Some(row.track.id.clone()),
                 library_id: row.library_id.clone(),
                 title: row.track.title.clone(),
+                explicit: row.track.explicit,
                 artist: row.track.artist.clone(),
                 credits: row.track.credits.clone(),
                 cover: row.cover.clone(),
@@ -532,6 +525,52 @@ mod tests {
         wav.resize(44 + len as usize, 0);
         std::fs::write(&file, wav).unwrap();
         file
+    }
+
+    #[test]
+    #[ignore = "plays only generated silent local WAVs using Windows MediaPlayer"]
+    fn windows_plays_preferred_edition_and_can_switch_back() {
+        let files = [silent_wav(8), silent_wav(10)];
+        let rows: Vec<_> = files
+            .iter()
+            .enumerate()
+            .map(|(i, file)| {
+                let mut row = SearchTrack::default();
+                row.track.id = format!("42_{}", i + 1);
+                row.track.title = "Fixture".into();
+                row.track.artist = "Test".into();
+                row.track.explicit = i == 1;
+                row.track.duration = 8. + 2. * i as f64;
+                let mut source = crate::vk::Source::default();
+                source.stream = Some(url::Url::from_file_path(file).unwrap());
+                row.source = Some(Arc::new(source));
+                row
+            })
+            .collect();
+        let mut deck = Deck::default();
+        deck.control(Control::Volume(0.));
+        deck.versions.set_library(&rows[1..]);
+        for enabled in [true, false] {
+            deck.versions.enabled = enabled;
+            assert!(deck.start(&rows[..1], 0, "Test", false));
+            let start = Instant::now();
+            loop {
+                let state = deck.snapshot();
+                if state.playing && state.can_seek && state.position > 0. {
+                    let expected = &rows[usize::from(enabled)].track;
+                    assert_eq!(state.track.as_ref().unwrap().explicit, enabled);
+                    assert_eq!(deck.queue().current.as_ref(), Some(&expected.id));
+                    assert!((state.duration - expected.duration).abs() < 0.1);
+                    break;
+                }
+                assert!(start.elapsed() < Duration::from_secs(8), "{:?}", deck.error);
+                thread::sleep(Duration::from_millis(30));
+            }
+        }
+        drop(deck);
+        for file in files {
+            let _ = std::fs::remove_file(file);
+        }
     }
 
     #[test]

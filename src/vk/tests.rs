@@ -308,6 +308,24 @@ fn artist_page_respects_block_order_and_page_identity() {
 }
 
 #[test]
+fn explicit_flag_and_edition_labels_are_separate_from_song_names() {
+    let mut value = json!({"owner_id":42,"id":5,"title":"Clean","is_explicit":1});
+    let row = song(&value, 42).unwrap();
+    assert!(row.track.explicit);
+    assert_eq!(row.track.title, "Clean");
+    value["subtitle"] = json!("Clean Version");
+    assert!(!song(&value, 42).unwrap().track.explicit);
+    value["is_explicit"] = json!(false);
+    value["subtitle"] = json!("Без цензуры");
+    assert!(song(&value, 42).unwrap().track.explicit);
+    value["subtitle"] = Value::Null;
+    value["title"] = json!("Трек [Explicit]");
+    assert!(song(&value, 42).unwrap().track.explicit);
+    value["title"] = json!("Clean");
+    assert!(!song(&value, 42).unwrap().track.explicit);
+}
+
+#[test]
 fn refuses_non_media_urls_and_restricted_tracks() {
     for s in [
         "file:///C:/sample.mp3",

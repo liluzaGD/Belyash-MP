@@ -250,6 +250,7 @@ impl Player {
                 .text_size(type_size::BODY)
                 .font_weight(FontWeight::SEMIBOLD),
             &track.title,
+            track.explicit,
             track.id.as_deref(),
             cx,
         );

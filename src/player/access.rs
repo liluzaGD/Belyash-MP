@@ -729,6 +729,7 @@ impl Player {
                     .child(card.with_animation("login-card", motion::entrance(), motion::reveal))
                     .child(div().flex_1()),
             )
+            .child(self.login_scroll.inset_bar())
             .when(self.snow.is_some(), |v| v.child(winter::lights()))
     }
 }

@@ -70,9 +70,13 @@ impl SearchInput {
     }
 
     pub fn clear(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_text("", window, cx);
+    }
+
+    pub fn set_text(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.replace(
             Some(0..self.text.encode_utf16().count()),
-            "",
+            text,
             None,
             false,
             window,

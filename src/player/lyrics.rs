@@ -446,83 +446,88 @@ impl Player {
             }
             let duration = self.playback.duration;
             let can_seek = self.playback.can_seek && duration > 0.;
-            body = body.child(
-                div()
-                    .id("lyrics-scroll")
-                    .smooth_scroll(&self.lyrics.scroll)
-                    .h_full()
-                    .flex_1()
-                    .min_w(px(0.))
-                    .flex()
-                    .flex_col()
-                    .pb(px(50.))
-                    .pr(px(10.))
-                    .children(verses.iter().enumerate().map(|(i, v)| {
-                        let block = div().flex_none().w_full().child(v.text.clone());
-                        if let Some((start, _)) = v.timing {
-                            let active = cursor == Some((i, true));
-                            let seconds = f64::from(start) / 1000.;
-                            return block
-                                .id(("lyric-line", i))
-                                .rounded(px(tokens::R_XS))
-                                .px(px(12.))
-                                .py(px(if edge < 185. { 6. } else { 9. }))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_size(if edge < 185. {
-                                    type_size::LEAD
-                                } else {
-                                    type_size::SECTION
-                                })
-                                .line_height(px(if edge < 185. { 26. } else { 31. }))
-                                .text_color(rgb(if active {
-                                    colors.mark
-                                } else {
-                                    colors.secondary
-                                }))
-                                .when(active, |el| el.bg(rgb(colors.active_bg)))
-                                .when(can_seek && seconds < duration, |el| {
-                                    el.cursor_pointer()
-                                        .when(!active, |el| {
-                                            el.hover(|s| {
-                                                s.bg(rgb(colors.hover)).text_color(rgb(colors.text))
+            body = body
+                .child(
+                    div()
+                        .id("lyrics-scroll")
+                        .smooth_scroll(&self.lyrics.scroll)
+                        .h_full()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .flex()
+                        .flex_col()
+                        .pb(px(50.))
+                        .pr(px(10.))
+                        .children(verses.iter().enumerate().map(|(i, v)| {
+                            let block = div().flex_none().w_full().child(v.text.clone());
+                            if let Some((start, _)) = v.timing {
+                                let active = cursor == Some((i, true));
+                                let seconds = f64::from(start) / 1000.;
+                                return block
+                                    .id(("lyric-line", i))
+                                    .rounded(px(tokens::R_XS))
+                                    .px(px(12.))
+                                    .py(px(if edge < 185. { 6. } else { 9. }))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_size(if edge < 185. {
+                                        type_size::LEAD
+                                    } else {
+                                        type_size::SECTION
+                                    })
+                                    .line_height(px(if edge < 185. { 26. } else { 31. }))
+                                    .text_color(rgb(if active {
+                                        colors.mark
+                                    } else {
+                                        colors.secondary
+                                    }))
+                                    .when(active, |el| el.bg(rgb(colors.active_bg)))
+                                    .when(can_seek && seconds < duration, |el| {
+                                        el.cursor_pointer()
+                                            .when(!active, |el| {
+                                                el.hover(|s| {
+                                                    s.bg(rgb(colors.hover))
+                                                        .text_color(rgb(colors.text))
+                                                })
                                             })
-                                        })
-                                        .on_click(cx.listener(move |p, _, w, cx| {
-                                            p.act(
-                                                Action::Playback(Control::Seek(seconds / duration)),
-                                                w,
-                                                cx,
-                                            );
-                                        }))
-                                })
-                                .into_any_element();
-                        }
-                        if v.heading {
-                            block
-                                .mt(px(if i == 0 { 0. } else { 22. }))
-                                .mb(px(6.))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(colors.mark))
-                                .text_size(type_size::BODY)
-                                .line_height(px(23.))
-                        } else {
-                            block
-                                .mt(px(if i > 0 && !verses[i - 1].heading {
-                                    16.
-                                } else {
-                                    0.
-                                }))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_size(if edge < 185. {
-                                    type_size::LEAD
-                                } else {
-                                    type_size::SECTION
-                                })
-                                .line_height(px(if edge < 185. { 28. } else { 33. }))
-                        }
-                        .into_any_element()
-                    })),
-            );
+                                            .on_click(cx.listener(move |p, _, w, cx| {
+                                                p.act(
+                                                    Action::Playback(Control::Seek(
+                                                        seconds / duration,
+                                                    )),
+                                                    w,
+                                                    cx,
+                                                );
+                                            }))
+                                    })
+                                    .into_any_element();
+                            }
+                            if v.heading {
+                                block
+                                    .mt(px(if i == 0 { 0. } else { 22. }))
+                                    .mb(px(6.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(colors.mark))
+                                    .text_size(type_size::BODY)
+                                    .line_height(px(23.))
+                            } else {
+                                block
+                                    .mt(px(if i > 0 && !verses[i - 1].heading {
+                                        16.
+                                    } else {
+                                        0.
+                                    }))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_size(if edge < 185. {
+                                        type_size::LEAD
+                                    } else {
+                                        type_size::SECTION
+                                    })
+                                    .line_height(px(if edge < 185. { 28. } else { 33. }))
+                            }
+                            .into_any_element()
+                        })),
+                )
+                .child(self.lyrics.scroll.bar());
         } else {
             let message = match self.lyrics.state {
                 State::Loading => "Ищем текст в LRCLIB…",
@@ -838,6 +843,7 @@ fn lrclib_live_search() {
             track: Some(Track {
                 id: Some(id.into()),
                 title: title.into(),
+                explicit: false,
                 artist: artist.into(),
                 cover: None,
                 credits: vec![],

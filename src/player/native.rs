@@ -209,6 +209,7 @@ impl Player {
     ) {
         let generation = self.generation;
         let mut deck = Deck::with_modes(self.preferences.shuffle, self.preferences.repeat);
+        deck.versions.enabled = self.preferences.prefer_explicit;
         deck.control(Control::Volume(self.preferences.volume_level()));
         deck.restore(client.user_id(), self.store.queue_path(client.user_id()));
         self.update_playback(deck.snapshot(), window, cx);

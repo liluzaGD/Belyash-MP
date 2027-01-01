@@ -47,13 +47,47 @@ fn link(
 pub(super) fn title(
     label: Div,
     text: &str,
+    explicit: bool,
     track: Option<&str>,
     cx: &Context<Player>,
 ) -> gpui::AnyElement {
-    match track {
+    let title = match track {
         Some(track) => link(label.self_start(), text, track, None, 0, cx).into_any_element(),
         None => label.child(text.to_owned()).into_any_element(),
+    };
+    if !explicit {
+        return title;
     }
+    let colors = palette(cx);
+    div()
+        .flex()
+        .items_center()
+        .self_start()
+        .max_w_full()
+        .min_w(px(0.))
+        .gap(px(6.))
+        .child(title)
+        .child(
+            div()
+                .id("explicit-badge")
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(px(16.))
+                .rounded(px(4.))
+                .bg(rgb(colors.tint))
+                .text_color(rgb(colors.mark))
+                .text_size(px(11.))
+                .line_height(px(14.))
+                .font_weight(FontWeight::BOLD)
+                .tooltip(|_, cx| {
+                    cx.new(|_| transport::ControlHint("Без цензуры · Explicit"))
+                        .into()
+                })
+                .child("E"),
+        )
+        .into_any_element()
 }
 
 pub(super) fn artists(

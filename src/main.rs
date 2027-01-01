@@ -23,6 +23,8 @@ mod theme;
 #[cfg(windows)]
 mod updates;
 #[cfg(windows)]
+mod versions;
+#[cfg(windows)]
 mod vk;
 #[cfg(windows)]
 mod web_auth;

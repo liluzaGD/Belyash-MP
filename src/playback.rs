@@ -31,6 +31,7 @@ pub struct Track {
     pub id: Option<String>,
     pub library_id: Option<String>,
     pub title: String,
+    pub explicit: bool,
     pub artist: String,
     pub credits: Vec<ArtistCredit>,
     pub cover: Option<String>,
@@ -89,6 +90,10 @@ pub struct ArtistCredit {
 pub struct QueueTrack {
     pub id: String,
     pub title: String,
+    #[serde(default)]
+    pub explicit: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub subtitle: String,
     pub artist: String,
     pub credits: Vec<ArtistCredit>,
     pub duration: f64,

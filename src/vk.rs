@@ -22,6 +22,8 @@ const VERSION: &str = "5.293";
 #[cfg(test)]
 pub(crate) mod tests;
 
+pub(crate) mod upload;
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Error {
     Storage,
@@ -170,6 +172,9 @@ fn stream_url(v: &Value) -> Option<Url> {
 
 fn song(v: &Value, user: i64) -> Option<SearchTrack> {
     let id = id(v)?;
+    let title = label(&v["title"]);
+    let subtitle = label(&v["subtitle"]);
+    let explicit = crate::versions::is_explicit(&title, &subtitle, flag(&v["is_explicit"]));
     let owned = v["owner_id"] == user;
     let save = if owned {
         SaveState::Saved
@@ -182,7 +187,9 @@ fn song(v: &Value, user: i64) -> Option<SearchTrack> {
         library_id: owned.then(|| id.clone()),
         track: QueueTrack {
             id,
-            title: label(&v["title"]),
+            title,
+            subtitle,
+            explicit,
             artist: label(&v["artist"]),
             credits: credits(v),
             duration: v["duration"].as_f64().unwrap_or_default().max(0.0),
